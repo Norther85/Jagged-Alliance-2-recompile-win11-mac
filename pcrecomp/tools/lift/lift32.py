@@ -325,6 +325,12 @@ class Lifter:
         self._body_addrs = None       # generate.py: this body's instruction addresses
         # Call targets whose first instruction is `pop r32` (see the call case).
         self.call_pop = call_pop or set()
+        # Call targets that read their own return address and return normally
+        # (`mov eax, [esp]; ret`, MSVC _ReturnAddress helpers). The call pushes
+        # the real return address instead of RECOMP_RETADDR. Dungeon Siege's
+        # FuBi events name themselves by it (0x45160D): with the dummy, no
+        # Skrit event handler is ever found.
+        self.call_retaddr = set()
         self._patched_imm = None
         self._patched_disp = None   # (placeholder, expr) for a patched disp32
         self._labels = None        # block starts of the function being lifted
@@ -1623,6 +1629,10 @@ class Lifter:
                     lines.append(f"RECOMP_CALL(recomp_{self.func_names[target]}); {comment}")
                 elif self.lifted is not None and target not in self.lifted:
                     lines.append(f"RECOMP_ICALL(0x{target:08X}u); {comment} /* not lifted */")
+                elif target in self.call_retaddr and not self._ss_fn:
+                    lines.append(f"{{ uint32_t _caller = g_cur_func; PUSH32(esp, 0x{insn.address + insn.size:08X}u);"
+                                 f" RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); sub_{target:08X}(); RECOMP_REGS_IN();"
+                                 f" g_cur_func = _caller; }} {comment}")
                 elif self.abi_keep.get(target) and not self._ss_fn:
                     # generate.py LIFT32_ABI: the callee keeps these for us
                     lines.append(f"RECOMP_CALL_K(sub_{target:08X}, 0x{self.abi_keep[target]:X}u); {comment}")

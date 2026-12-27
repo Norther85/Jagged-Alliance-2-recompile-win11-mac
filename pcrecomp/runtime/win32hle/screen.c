@@ -30,6 +30,9 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
+#ifdef __APPLE__
+#include "screen_fsr.h"
+#endif
 
 #define WM_MOUSEMOVE   0x0200u
 #define WM_LBUTTONDOWN 0x0201u
@@ -66,22 +69,38 @@ static int g_pre_w, g_pre_h;
 /* How the picture is scaled, as the Windows presenter offers (F12 cycles):
  * sharp-bilinear (an integer prescale, nearest, then the rest bilinear),
  * smooth (bilinear), crt (sharp with scanlines), nearest, integer (whole
- * multiples only). The bars beside a letterboxed picture are a dark blur of
- * it, or black. */
-static const char *const k_modes[] = { "sharp", "smooth", "crt", "nearest", "integer" };
+ * multiples only) and, on a Mac, fsr (screen_fsr.m: edges drawn smooth). The
+ * bars beside a letterboxed picture are a dark blur of it, or black. */
+static const char *const k_modes[] = { "sharp", "smooth", "crt", "nearest", "integer",
+#ifdef __APPLE__
+                                       "fsr",
+#endif
+};
+#define N_MODES ((int)(sizeof k_modes / sizeof *k_modes))
+#define MODE_FSR 5
 static int g_mode, g_bars = 1;
 void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* to remember them */
 int hle_screen_scale(const char *name) {
-    for (int i = 0; i < 5; i++) if (name && !strcmp(name, k_modes[i])) return g_mode = i, 1;
+    for (int i = 0; i < N_MODES; i++) if (name && !strcmp(name, k_modes[i])) return g_mode = i, g_shown_seq = ~0u, 1;
     return 0;
 }
 void hle_screen_bars(int blur) { g_bars = blur != 0; }
+static int g_full_told;                                  /* full screen, as the hook last heard */
 static void settings_changed(void) {
-    g_shown_seq = ~0u;
+    g_shown_seq = ~0u, g_full_told = g_fullscreen;
     if (hle_screen_settings_hook) hle_screen_settings_hook(k_modes[g_mode], g_bars, g_fullscreen);
 }
 static void menu_draw(void);
 static int g_menu_depth;                                 /* hle_screen_menu's levels open; 0: closed */
+static int g_released;                                   /* the mouse let go, until a click (confine_update) */
+/* The desktop has its own ways in and out of full screen (a Mac window's green
+ * button), so the window itself knows best. */
+static int is_fullscreen(void) {
+#ifndef __EMSCRIPTEN__
+    if (g_win) g_fullscreen = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN) != 0;
+#endif
+    return g_fullscreen;
+}
 static void set_fullscreen(int on) {
     g_fullscreen = on, g_menu_depth = 0;
 #ifdef __EMSCRIPTEN__
@@ -94,11 +113,31 @@ static void set_fullscreen(int on) {
 void hle_screen_fullscreen(int on) { set_fullscreen(on != 0); }
 const char *hle_screen_settings(int *bars, int *fullscreen) {
     if (bars) *bars = g_bars;
-    if (fullscreen) *fullscreen = g_fullscreen;
+    if (fullscreen) *fullscreen = is_fullscreen();
     return k_modes[g_mode];
 }
-static uint32_t *g_conv;                                 /* 8-bit frames converted */
+static uint32_t *g_conv;                                 /* 8-bit and vivid frames converted */
 static size_t g_conv_n;
+/* The Windows presenter's vivid look: 1.3x saturation and a little contrast.
+ * present_d3d.c's formula worked out for one part of a pixel, 0 to 255:
+ * 1.404 c - 0.324 luma - 10.2, here in 1/65536. */
+static int g_vivid;
+void hle_screen_vivid(int on) { g_vivid = on != 0, g_shown_seq = ~0u; }
+int hle_screen_is_vivid(void) { return g_vivid; }
+uint32_t hle_screen_vivid_pixel(uint32_t c) {
+    int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255, l = r * 6349 + g * 12464 + b * 2421 + 635699;
+    r = (r * 92013 - l) >> 16, g = (g * 92013 - l) >> 16, b = (b * 92013 - l) >> 16;
+    r = r < 0 ? 0 : r > 255 ? 255 : r, g = g < 0 ? 0 : g > 255 ? 255 : g, b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return 0xFF000000u | (uint32_t)(r << 16 | g << 8 | b);
+}
+/* The same for RGB565, from a table: 0.1 ms a picture of 640x480, where
+ * working each pixel out takes 0.6 (6% of a core at 100 pictures a second). */
+static const uint32_t *vivid565(void) {
+    static uint32_t t[65536];
+    for (uint32_t v = 0; !t[65535] && v < 65536; v++)
+        t[v] = hle_screen_vivid_pixel(((v >> 11) * 527 + 23) >> 6 << 16 | ((v >> 5 & 63) * 259 + 33) >> 6 << 8 | ((v & 31) * 527 + 23) >> 6);
+    return t;
+}
 void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* a recorder, a checksum */
 /* A host's own picture at twice the size (an HD layer): fills out with 2w x
  * 2h XRGB from the 16-bit frame and returns 1, or returns 0 for the 1x. */
@@ -273,11 +312,8 @@ static void pace(void) {
         if (now < due && due - now < (uint64_t)freq) {
             hle_block_begin();
             uint64_t spin = (uint64_t)(0.0002 * freq);   /* sleep to 0.2 ms short, then spin: sleeps overshoot */
-            if (due - now > spin) {
-                double s = (double)(due - now - spin) / freq;
-                struct timespec ts = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };
-                nanosleep(&ts, NULL);
-            }
+            if (due - now > spin)                          /* on time: see hle_sleep_us */
+                hle_sleep_us((uint64_t)((double)(due - now - spin) / freq * 1e6));
             while (SDL_GetPerformanceCounter() < due) {}
             hle_block_end();
             now = due;
@@ -285,6 +321,24 @@ static void pace(void) {
     }
     last_call = now;
     g_pace_k = k, g_pace_hz = hz;
+}
+/* A test's picture of the window: what --shot has is the game's own frame,
+ * before the scaling. Asked for on any thread, taken on SDL's. */
+static char g_shown_file[1024];
+static volatile int g_shown_wanted;
+void hle_screen_shown(const char *file) {
+    snprintf(g_shown_file, sizeof g_shown_file, "%s", file);
+    g_shown_wanted = 1;
+    g_shown_seq = ~0u;
+}
+static void save_shown(void) {
+    int w, h;
+    g_shown_wanted = 0;
+    SDL_GetRendererOutputSize(g_ren, &w, &h);
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGB888);
+    if (!s || SDL_RenderReadPixels(g_ren, NULL, SDL_PIXELFORMAT_RGB888, s->pixels, s->pitch) != 0 || SDL_SaveBMP(s, g_shown_file) != 0)
+        fprintf(stderr, "[screen] %s: %s\n", g_shown_file, SDL_GetError());
+    SDL_FreeSurface(s);
 }
 /* flip: the game flipped, and this frame is shown, paced (pace). */
 static void present(int flip) {
@@ -354,26 +408,6 @@ static void present(int flip) {
         if (g_hd_n < (size_t)w * h * 4) { free(g_hd); g_hd_n = (size_t)w * h * 4; g_hd = (uint32_t *)malloc(g_hd_n * 4); }
         hd = g_hd && hle_screen_compose_hook(px, pitch, w, h, g_hd);
     }
-    int fmt = bpp == 16 && !hd ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
-    int tw = hd ? 2 * w : w, th = hd ? 2 * h : h;
-    if (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt) {
-        if (g_tex) SDL_DestroyTexture(g_tex);
-        g_tex = SDL_CreateTexture(g_ren, (Uint32)fmt, SDL_TEXTUREACCESS_STREAMING, tw, th);
-        g_tex_w = tw, g_tex_h = th, g_tex_fmt = fmt;
-    }
-    if (hd) {
-        SDL_UpdateTexture(g_tex, NULL, g_hd, tw * 4);
-    } else if (bpp == 8) {
-        if (g_conv_n < (size_t)w * h) { free(g_conv); g_conv_n = (size_t)w * h; g_conv = (uint32_t *)malloc(g_conv_n * 4); }
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
-                uint32_t e = pal ? pal[px[(size_t)y * pitch + x]] : 0;   /* PALETTEENTRY r, g, b */
-                g_conv[(size_t)y * w + x] = 0xFF000000u | (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF);
-            }
-        SDL_UpdateTexture(g_tex, NULL, g_conv, w * 4);
-    } else {
-        SDL_UpdateTexture(g_tex, NULL, px, pitch);
-    }
     int ww, wh;
     SDL_GetRendererOutputSize(g_ren, &ww, &wh);
     if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
@@ -384,9 +418,44 @@ static void present(int flip) {
         g_dst.w = w * k, g_dst.h = h * k;
     }
     g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
+    int bars = g_bars && (g_dst.w < ww || g_dst.h < wh), fsr = 0;
+#ifdef __APPLE__
+    fsr = g_mode == MODE_FSR && !hd && !ov && g_dst.w >= w && hle_fsr_ready(g_ren);
+#endif
+    int fmt = bpp == 16 && !hd && !g_vivid ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
+    int tw = hd ? 2 * w : w, th = hd ? 2 * h : h;
+    int tex = !fsr || bars;                              /* fsr has a texture of its own: SDL's is for the bars then */
+    if (tex && (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt)) {
+        if (g_tex) SDL_DestroyTexture(g_tex);
+        g_tex = SDL_CreateTexture(g_ren, (Uint32)fmt, SDL_TEXTUREACCESS_STREAMING, tw, th);
+        g_tex_w = tw, g_tex_h = th, g_tex_fmt = fmt;
+    }
+    if (hd) {
+        SDL_UpdateTexture(g_tex, NULL, g_hd, tw * 4);
+    } else if (bpp == 8 || g_vivid) {
+        if (g_conv_n < (size_t)w * h) { free(g_conv); g_conv_n = (size_t)w * h; g_conv = (uint32_t *)malloc(g_conv_n * 4); }
+        const uint32_t *t565 = bpp == 16 ? vivid565() : NULL;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                const uint8_t *p = px + (size_t)y * pitch + (size_t)x * (bpp / 8);
+                uint32_t c;
+                if (bpp == 8) {
+                    uint32_t e = pal ? pal[*p] : 0;      /* PALETTEENTRY r, g, b */
+                    c = 0xFF000000u | (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF);
+                } else if (t565) {                       /* vivid: plain RGB565 goes to the renderer as it is */
+                    g_conv[(size_t)y * w + x] = t565[p[0] | (uint32_t)p[1] << 8];
+                    continue;
+                } else {
+                    memcpy(&c, p, 4);
+                }
+                g_conv[(size_t)y * w + x] = g_vivid ? hle_screen_vivid_pixel(c) : c;
+            }
+        px = (const uint8_t *)g_conv, pitch = w * 4, bpp = 32;
+    }
+    if (!hd && tex) SDL_UpdateTexture(g_tex, NULL, px, pitch);
     SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
     SDL_RenderClear(g_ren);
-    if (g_bars && (g_dst.w < ww || g_dst.h < wh)) {     /* the bars: the picture, tiny then stretched, dark */
+    if (bars) {                                          /* the bars: the picture, tiny then stretched, dark */
         if (!g_small) g_small = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_TARGET, 24, 15);
         if (g_small) {
             SDL_SetTextureScaleMode(g_tex, SDL_ScaleModeLinear);
@@ -398,7 +467,10 @@ static void present(int flip) {
             SDL_RenderCopy(g_ren, g_small, NULL, NULL);
         }
     }
-    int sharp = g_mode == 0 || g_mode == 2;
+#ifdef __APPLE__
+    if (fsr) hle_fsr_draw(g_ren, px, w, h, pitch, bpp == 16, &g_dst, ww, wh);
+#endif
+    int sharp = !fsr && (g_mode == 0 || g_mode == 2 || g_mode == MODE_FSR);   /* fsr where there is no Metal: sharp */
     int k = g_dst.w / tw < g_dst.h / th ? g_dst.w / tw : g_dst.h / th;
     if (sharp && k >= 1 && (tw * k != g_dst.w || th * k != g_dst.h)) {
         if (!g_pre || g_pre_w != tw * k || g_pre_h != th * k) {
@@ -414,7 +486,7 @@ static void present(int flip) {
         SDL_SetRenderTarget(g_ren, NULL);
         SDL_SetTextureScaleMode(g_pre, SDL_ScaleModeLinear);
         SDL_RenderCopy(g_ren, g_pre, NULL, &g_dst);
-    } else {
+    } else if (!fsr) {
         SDL_SetTextureScaleMode(g_tex, g_mode == 1 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         SDL_RenderCopy(g_ren, g_tex, NULL, &g_dst);
     }
@@ -448,6 +520,10 @@ static void present(int flip) {
     }
     if (g_menu_depth) menu_draw();
     if (flip) pace();
+#ifdef __APPLE__
+    if (fsr) hle_fsr_wait();
+#endif
+    if (g_shown_wanted) save_shown();
     SDL_RenderPresent(g_ren);
     if (flip) g_paced_back = SDL_GetPerformanceCounter();
     static int trace = -1;
@@ -751,7 +827,8 @@ static void web_menu_poll(void) {
 #ifndef __EMSCRIPTEN__
 void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id)) {
     int pw, ph, ww, wh, mx, my;
-    if (!g_ren || !items || n <= 0) return;
+    if (!g_ren) return;
+    if (!items || n <= 0) { menu_close(); return; }
     SDL_GetRendererOutputSize(g_ren, &pw, &ph);
     SDL_GetWindowSize(g_win, &ww, &wh);
     int scale = ww > 0 && pw >= 2 * ww ? 2 : 1;          /* ponytail: 1x or 2x; a fractional HiDPI scale gets 1x */
@@ -798,8 +875,12 @@ static SDL_Rect to_points(SDL_Rect r) {
 #else
 #define RELEASE_KEYS "Ctrl+Super"
 #endif
-static int g_confine = 1, g_released, g_regrab_up;
+static int g_confine = 1, g_regrab_up;
 void hle_screen_confine(int on) { g_confine = on != 0; }
+void hle_screen_let_go(void) {
+    if (!g_released) fprintf(stderr, "[screen] mouse let go (" RELEASE_KEYS "); click the window to hold it again\n");
+    g_released = 1;
+}
 /* A game holding the mouse for its movement alone (dinput.c): while the
  * mouse is held, the window gives that (SDL's relative mode), so the game's
  * cursor goes on where the desktop's pointer would stop at the edge. */
@@ -852,6 +933,8 @@ void hle_screen_pump(void) {
             else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) fprintf(stderr, "[input] button %d %s at %d,%d\n", e.button.button, e.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", e.button.x, e.button.y);
         }
 #endif
+        /* held down, F9 to F12 act once: F12 does not run through the scalings, F10 does not open and close its menu */
+        if (e.type == SDL_KEYDOWN && e.key.repeat && e.key.keysym.scancode >= SDL_SCANCODE_F9 && e.key.keysym.scancode <= SDL_SCANCODE_F12) continue;
         if (g_menu_depth && menu_event(&e)) continue;
         if (g_menu_eat_up && e.type == SDL_MOUSEBUTTONUP) { g_menu_eat_up = 0; continue; }
         switch (e.type) {
@@ -867,18 +950,21 @@ void hle_screen_pump(void) {
             /* Ctrl+Cmd (Ctrl+Win, Ctrl+Super), as a virtual machine's: let the mouse go */
             if (e.type == SDL_KEYDOWN && (e.key.keysym.mod & KMOD_CTRL) && (e.key.keysym.mod & KMOD_GUI)
                 && (sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL || sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI)) {
-                if (!g_released) fprintf(stderr, "[screen] mouse let go (" RELEASE_KEYS "); click the window to hold it again\n");
-                g_released = 1;
+                hle_screen_let_go();
                 break;
             }
+#ifdef __APPLE__
+            /* with Cmd held a key is the Mac's (Cmd+H, menubar.m's Cmd+comma), not a letter for the game */
+            if (e.type == SDL_KEYDOWN && (e.key.keysym.mod & KMOD_GUI)) break;
+#endif
             /* the presenter's keys, the Windows build's: they do not reach the game */
             if ((sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
-                if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
+                if (e.type == SDL_KEYDOWN) set_fullscreen(!is_fullscreen());
                 break;
             }
             if (sc == SDL_SCANCODE_F12) {
                 if (e.type == SDL_KEYDOWN) {
-                    g_mode = (g_mode + 1) % 5;
+                    g_mode = (g_mode + 1) % N_MODES;
                     fprintf(stderr, "[screen] scaling: %s\n", k_modes[g_mode]);
                     settings_changed();
                 }
@@ -926,7 +1012,13 @@ void hle_screen_pump(void) {
             break;
         }
         case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) g_menu_depth = 0;   /* placed for the old size */
+            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                g_menu_depth = 0;                        /* placed for the old size */
+                if (is_fullscreen() != g_full_told) {    /* the desktop's own ways: the green button, Ctrl+Cmd+F, whose first two keys let go of the mouse */
+                    g_released = 0;
+                    settings_changed();
+                }
+            }
             if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_EXPOSED) g_shown_seq = ~0u;
             break;
         default: break;
@@ -964,13 +1056,14 @@ static void primary_changed(void) {
 }
 
 int hle_screen_open(const char *title, int fullscreen, int headless) {
-    g_headless = headless, g_fullscreen = fullscreen;
+    g_headless = headless, g_fullscreen = g_full_told = fullscreen;
     hle_set_pump_hook(hle_screen_pump);
     hle_input_relative_hook = want_relative;
     hle_gdi_window_hook = present_gdi;                   /* a GDI game's blit shows, pumping or not (a loading bar) */
     if (headless) return 0;
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process: SDL would make them a close the game can refuse */
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1"); /* macOS: full screen in its own Space, as apps do */
+    SDL_SetHint("SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY", "0");   /* the top bar stays away there: a game scrolls at the screen's edge */
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
     g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 960,
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)

@@ -1,0 +1,22 @@
+{
+  "game": "game",
+  "cd": null,
+  "smoke": {
+    "seconds": 30,
+    "shots": [
+      7,
+      16,
+      28
+    ],
+    "input": [
+      "--key",
+      "8",
+      "esc",
+      "--click",
+      "19",
+      "320",
+      "290"
+    ],
+    "why": "Esc skips the splash movie (it does nothing while the movie is still being opened). The click is START NEW GAME. 7 s: the Sir-Tech splash, 16 s: the main menu, 28 s: the settings of a new game."
+  }
+}

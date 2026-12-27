@@ -9,6 +9,25 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(ja2 C)
 
+if(NOT WIN32)
+  # macOS (Apple silicon or Intel) and Linux: the same lifted C on pcrecomp's
+  # win32hle, no Windows and no Wine. mac/port.c is the whole host
+  # (pcrecomp/docs/MACOS.md):
+  #   python3 -I ../pcrecomp/tools/macport/macport.py build .
+  set(PCRECOMP "${CMAKE_SOURCE_DIR}/../pcrecomp" CACHE PATH "pcrecomp checkout")
+  if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+  endif()
+  # Optimised: the lifted C takes minutes to compile instead of one, and the game
+  # less of the processor: scrolling the map in a window took 40% of a core at -O0
+  # and takes 25% (docs/plan.md). -DPCRECOMP_GEN_OPT=OFF (build-mac.sh --quick)
+  # for a quick build after a new lift.
+  option(PCRECOMP_GEN_OPT "optimise the generated C" ON)
+  include(${PCRECOMP}/cmake/pcrecomp_hle.cmake)
+  pcrecomp_hle_executable(ja2 SOURCES mac/port.c)
+  return()
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "the host must be 32-bit: use build.cmd (vcvarsall amd64_x86)")
 endif()

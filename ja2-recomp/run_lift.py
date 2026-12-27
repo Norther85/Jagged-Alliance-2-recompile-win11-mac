@@ -104,6 +104,25 @@ def register_jump_tables(md, code, cs, ce, read):
     return out
 
 
+def replace_changed(new, out):
+    """The new chunks in place of the old ones. A file that says the same is left
+    alone, and so is its time, which is what the builds go by: a lift that changes
+    nothing compiles nothing, on Windows or on a Mac that shares this folder. Line
+    ends do not count: the two systems write their own."""
+    def text(path):
+        with open(path, encoding='latin-1') as f:
+            return f.read()
+    os.makedirs(out, exist_ok=True)
+    fresh = set(os.listdir(new))
+    for f in set(os.listdir(out)) - fresh:             # a smaller lift must not leave stale chunks
+        os.remove(os.path.join(out, f))
+    for f in fresh:
+        a, b = os.path.join(new, f), os.path.join(out, f)
+        if not (os.path.exists(b) and text(a) == text(b)):
+            os.replace(a, b)
+    shutil.rmtree(new, ignore_errors=True)
+
+
 def lift_module(name, split):
     img = os.path.join(WORK, 'rebased', name)
     catalog = os.path.join(WORK, name + '.functions.json')
@@ -139,8 +158,9 @@ def lift_module(name, split):
     lifter = Lifter(iat_map=iat, lifted=set(byaddr), precise_carry=True, precise_sbb=True)
 
     out = os.path.join(OUT, os.path.splitext(name)[0])
-    shutil.rmtree(out, ignore_errors=True)             # a smaller lift must not leave stale chunks
-    os.makedirs(out)
+    new = os.path.join(WORK, 'gen-new')                # replace_changed moves what differs into out
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
     starts = {a for a in byaddr if byaddr[a].get('entry_kind') != 'alias'}
     starts -= find_splits(md, code, cs, ce, starts)   # still dispatchable, just not a wall
     entries, chunk, idx, errors, dirty, ehs, unimpl = [], [], 0, 0, 0, 0, {}
@@ -218,15 +238,16 @@ def lift_module(name, split):
             chunk.append((body, addr, fname))
             entries.append(addr)
             if len(chunk) >= split:
-                write_chunk(out, idx, chunk)
+                write_chunk(new, idx, chunk)
                 idx, chunk = idx + 1, []
         todo = sorted(t for t in outside if cs <= t < ce and t not in byaddr)
         for t in todo:
             byaddr[t] = {'address': t}
         added += len(todo)
     if chunk:
-        write_chunk(out, idx, chunk)
+        write_chunk(new, idx, chunk)
         idx += 1
+    replace_changed(new, out)
     json.dump(sorted(entries), open(os.path.join(WORK, name + '.entries.json'), 'w'))
     print('    %s: lifted %d (+%d outside the catalog), errors %d, no terminator %d, %d catch, %d files'
           % (name, len(entries), added, errors, dirty, ehs, idx), flush=True)

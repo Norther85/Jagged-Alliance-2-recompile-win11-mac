@@ -27,6 +27,7 @@
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -59,10 +60,16 @@ static int at_or_under(const char *path, const char *root) {
  * not have thousands of times as it loads. On a storage whose every call
  * is a message to another thread (the browser's) that took minutes, so a
  * directory's listing is kept until something is written anywhere
- * (hle_path_changed: the writers call it). */
+ * (hle_path_changed: the writers call it). A name not in a listing older than
+ * DIR_SURE_MS is looked for once more in a new one, in case another program
+ * made the file; so "not there" is an answer to trust, and nothing has to ask
+ * the disk again (CreateFileA). Jagged Alliance 2 tries each file loose, up to
+ * three times, before its archives: some 1,200 opens before its menu, 4 ms
+ * each with the game on a network share. */
 #define DIR_CACHE 16
+#define DIR_SURE_MS 2000u
 typedef struct { char *name; int is_dir; } dent_t;
-static struct { char *dir; dent_t *ents; int n; unsigned gen; } g_dc[DIR_CACHE];
+static struct { char *dir; dent_t *ents; int n; unsigned gen; uint32_t at; int blind; } g_dc[DIR_CACHE];
 static int g_dc_next;
 static unsigned g_path_gen = 1;
 static pthread_mutex_t g_dc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -77,7 +84,9 @@ static void dc_drop(int i) {
 static int dir_find(const char *dir, const char *want, char *name, size_t n, int *is_dir) {
     unsigned gen = g_path_gen;
     pthread_mutex_lock(&g_dc_lock);
-    int slot = -1;
+    int slot, found = 0, fresh = 0;
+again:
+    slot = -1;
     for (int i = 0; i < DIR_CACHE; i++)
         if (g_dc[i].dir && !strcmp(g_dc[i].dir, dir)) { slot = i; break; }
     if (slot >= 0 && g_dc[slot].gen != gen) { dc_drop(slot); slot = -1; }
@@ -87,6 +96,7 @@ static int dir_find(const char *dir, const char *want, char *name, size_t n, int
         int cap = 64, cnt = 0;
         dent_t *ents = (dent_t *)malloc(sizeof *ents * (size_t)cap);
         DIR *d = opendir(dir);
+        g_dc[slot].blind = !d && errno != ENOENT && errno != ENOTDIR;   /* there, but not to be listed */
         struct dirent *e;
         while (d && (e = readdir(d))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -103,14 +113,23 @@ static int dir_find(const char *dir, const char *want, char *name, size_t n, int
         }
         if (d) closedir(d);
         g_dc[slot].dir = strdup(dir), g_dc[slot].ents = ents, g_dc[slot].n = cnt, g_dc[slot].gen = gen;
+        g_dc[slot].at = hle_ticks_ms(), fresh = 1;
     }
-    int found = 0;
     for (int k = 0; k < g_dc[slot].n && !found; k++)
         if (!strcasecmp(g_dc[slot].ents[k].name, want)) {
             snprintf(name, n, "%s", g_dc[slot].ents[k].name);
             if (is_dir) *is_dir = g_dc[slot].ents[k].is_dir;
             found = 1;
         }
+    if (!found && g_dc[slot].blind) {
+        char full[1536];
+        struct stat st;
+        snprintf(full, sizeof full, "%s/%s", dir, want);
+        if (lstat(full, &st) == 0) { snprintf(name, n, "%s", want); if (is_dir) *is_dir = S_ISDIR(st.st_mode); found = 1; }
+    }
+#ifndef __EMSCRIPTEN__                                    /* there a listing is slow, and no other program writes */
+    if (!found && !fresh && hle_ticks_ms() - g_dc[slot].at > DIR_SURE_MS) { dc_drop(slot); goto again; }
+#endif
     pthread_mutex_unlock(&g_dc_lock);
     return found;
 }
@@ -274,11 +293,12 @@ int hle_host_path(const char *guest, char *out, size_t n) {
     int exists = host_path_plain(guest, out, n);
     char ov[1024];
     struct stat st;
-    /* A file only: a directory stays the game's (the cwd is set through here,
-     * and FindFirstFileA lists both) */
+    /* A file, or a directory the game does not have (one a save made): a
+     * directory both have stays the game's (the cwd is set through here, and
+     * FindFirstFileA lists both) */
     int is_dir = 0;
     (void)st;
-    if (g_overlay && hle_overlay_of(out, ov, sizeof ov) == 1 && cached_stat(ov, &is_dir) && !is_dir) {
+    if (g_overlay && hle_overlay_of(out, ov, sizeof ov) == 1 && cached_stat(ov, &is_dir) && (!is_dir || !exists)) {
         snprintf(out, n, "%s", ov);
         return 1;
     }

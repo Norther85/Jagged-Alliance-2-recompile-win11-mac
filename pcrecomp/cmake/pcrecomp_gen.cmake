@@ -9,6 +9,12 @@
 # instead. OPTIONS are added to the generated files only. The list of files is
 # left in PCRECOMP_GEN_SOURCES.
 #
+# That "little" is Windows', where the guest's registers are globals. In a
+# win32hle build they are locals (RECOMP_LOCAL_REGS), which the optimiser keeps
+# in the CPU's own registers, and there it is worth it: turn it on in the port's
+# CMakeLists.txt before the include.
+#   option(PCRECOMP_GEN_OPT "optimise the generated C" ON)
+#
 #   include(${PCRECOMP}/cmake/pcrecomp_gen.cmake)
 #   pcrecomp_gen_sources(mygame)
 option(PCRECOMP_GEN_OPT "optimise the generated C (slow to compile)" OFF)
@@ -37,7 +43,12 @@ function(pcrecomp_gen_sources target)
     endif()
   else()
     set(opts -w)
-    if(NOT PCRECOMP_GEN_OPT)
+    if(PCRECOMP_GEN_OPT)
+      # The MEM macros are volatile, so they keep their order; the block fills
+      # (MEMSET32) are not, and a fill read back at another size must stay before
+      # the read. No debug info: it makes objects several times the size.
+      list(APPEND opts -fno-strict-aliasing -g0)
+    else()
       list(APPEND opts -O0)
     endif()
   endif()

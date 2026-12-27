@@ -47,6 +47,7 @@
 #define WSAEINVAL        10022u
 #define WSAEADDRINUSE    10048u
 #define WSAECONNRESET    10054u
+#define WSAECONNREFUSED  10061u
 #define WSAHOST_NOT_FOUND 11001u
 #define FD_READ  0x01u
 #define FD_WRITE 0x02u
@@ -59,7 +60,7 @@ static uint32_t wsa_errno(int e) {
     case EADDRINUSE:  return WSAEADDRINUSE;
     case EINVAL:      return WSAEINVAL;
     case EBADF: case ENOTSOCK: return WSAENOTSOCK;
-    case ECONNRESET: case ECONNREFUSED: return WSAECONNRESET;
+    case ECONNRESET: case ECONNREFUSED: case EPIPE: return WSAECONNRESET;
     case EAFNOSUPPORT: return WSAEAFNOSUPPORT;
     default: return 10000u + (uint32_t)e;
     }
@@ -70,6 +71,12 @@ static int is_ipx(int fd) { return fd >= 0 && fd < 0x10000 && (g_ipx[fd >> 3] >>
 #define AF_IPX_WIN    6
 #define NSPROTO_IPX   1000u
 #define FAIL(n) do { g_wsa_error = wsa_errno(errno); RET(SOCKET_ERROR, n); } while (0)
+
+/* A call that waits (accept, connect, a send the other side is not reading)
+ * gives the machine to the other guest threads meanwhile. Commandos' server
+ * keeps one thread in accept: while that held the machine, no other ran, and
+ * a player who had joined was never answered. */
+static int blocks(int fd) { int fl = fcntl(fd, F_GETFL); return fl >= 0 && !(fl & O_NONBLOCK); }
 
 /* sockaddr_in is laid out the same on both (family is a little-endian u16). */
 static void to_host(const uint8_t *g, struct sockaddr_in *h) {
@@ -143,14 +150,57 @@ static void w_bind(void) {                               /* (s, addr, len) */
     int fd = fd_of(A32(0));
     if (is_ipx(fd)) ipx_to_host((const uint8_t *)APTR(1), &a, 1);   /* any address, the socket's port */
     else to_host((const uint8_t *)APTR(1), &a);
+    /* Windows listens again at once on a port whose last connections have
+     * just closed (a server stopped and started); BSD refuses it for half a
+     * minute unless asked. Two servers on one port still fail, on both. */
+    int type = 0, one = 1;
+    socklen_t tl = sizeof type;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) FAIL(3);
     RET(0, 3);
 }
+#define CONNECT_MS 21000                                 /* Windows gives up on an address nobody answers at; macOS takes 75 s */
 static void w_connect(void) {
     struct sockaddr_in a;
+    int fd = fd_of(A32(0)), wait = blocks(fd), e = 0;
     to_host((const uint8_t *)APTR(1), &a);
-    if (connect(fd_of(A32(0)), (struct sockaddr *)&a, sizeof a) != 0) FAIL(3);
+    if (wait) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) e = errno;
+    if (wait) {
+        if (e == EINPROGRESS) {
+            struct pollfd p = { fd, POLLOUT, 0 };
+            socklen_t l = sizeof e;
+            hle_block_begin();
+            int r = poll(&p, 1, CONNECT_MS);
+            hle_block_end();
+            if (r != 1) e = ETIMEDOUT;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l) != 0) e = errno;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    }
+    if (e) {
+        g_wsa_error = e == EINPROGRESS ? WSAEWOULDBLOCK : e == ECONNREFUSED ? WSAECONNREFUSED : wsa_errno(e);
+        RET(SOCKET_ERROR, 3);
+    }
     RET(0, 3);
+}
+static void w_accept(void) {                             /* (s, &addr, &addrlen) */
+    struct sockaddr_in a;
+    socklen_t l = sizeof a;
+    int from = fd_of(A32(0)), wait = blocks(from);
+    if (wait) hle_block_begin();
+    int fd = accept(from, (struct sockaddr *)&a, &l), e = errno;
+    if (wait) hle_block_end();
+    errno = e;
+    if (fd < 0 || fd >= 0x10000) { if (fd >= 0) close(fd); g_wsa_error = wsa_errno(errno); RET(INVALID_SOCKET, 3); }
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    g_ipx[fd >> 3] &= (uint8_t)~(1 << (fd & 7));
+    if (A32(1)) to_guest(&a, (uint8_t *)APTR(1));
+    if (A32(2)) MEM32(A32(2)) = 16;
+    RET(SOCK_BASE + (uint32_t)fd, 3);
 }
 static void w_listen(void) { if (listen(fd_of(A32(0)), (int)A32(1)) != 0) FAIL(2); RET(0, 2); }
 static int nettrace(void) { static int on = -1; if (on < 0) on = getenv("HLE_NETTRACE") != NULL; return on; }
@@ -173,7 +223,23 @@ static void w_sendto(void) {                             /* (s, buf, len, flags,
     if (n < 0) FAIL(6);
     RET((uint32_t)n, 6);
 }
-static void w_send(void) { ssize_t n = send(fd_of(A32(0)), APTR(1), A32(2), MSG_NOSIGNAL); if (n < 0) FAIL(4); RET((uint32_t)n, 4); }
+static void w_send(void) {                               /* (s, buf, len, flags) */
+    int fd = fd_of(A32(0)), e;
+    const uint8_t *p = (const uint8_t *)APTR(1);
+    uint32_t len = A32(2);
+    ssize_t n = send(fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    int full = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    if ((full || (n >= 0 && (uint32_t)n < len)) && blocks(fd)) {   /* no room for all of it: wait for the rest */
+        uint32_t sent = full ? 0 : (uint32_t)n;
+        hle_block_begin();
+        n = send(fd, p + sent, len - sent, MSG_NOSIGNAL), e = errno;
+        hle_block_end();
+        errno = e;
+        if (n >= 0) n += sent;
+    }
+    if (n < 0) FAIL(4);
+    RET((uint32_t)n, 4);
+}
 static void w_recvfrom(void) {                           /* (s, buf, len, flags, from, &fromlen) */
     struct sockaddr_in a;
     socklen_t al = sizeof a;
@@ -286,7 +352,9 @@ static void w_gethostbyname(void) {
     static __thread guest_hostent *he;
     if (!he) he = (guest_hostent *)hle_alloc(sizeof *he);
     const char *name = ASTR(0);
-    struct hostent *h = name ? gethostbyname(name) : NULL;
+    char self[256];
+    int own = name && gethostname(self, sizeof self) == 0 && !strcasecmp(name, self);
+    struct hostent *h = name && !own ? gethostbyname(name) : NULL;
     memset(he, 0, sizeof *he);
     he->name = hle_va(he->nm);
     he->aliases = hle_va(&he->none);
@@ -300,19 +368,25 @@ static void w_gethostbyname(void) {
         }
         RETP(he, 1);
     }
-    /* Windows always resolves its own name; a Mac's (a .local name) may not
-     * be in the resolver gethostbyname uses, and a game that looks itself up
-     * goes on as if it had an address (Yuri's Revenge's WOnline screen does).
-     * Its own name is its interfaces' IPv4 addresses, or loopback. */
-    char self[256];
-    if (!name || gethostname(self, sizeof self) != 0 || strcasecmp(name, self)) { g_wsa_error = WSAHOST_NOT_FOUND; RET(0, 1); }
+    /* Windows always resolves its own name, to its network addresses; a
+     * Mac's (a .local name) may not be in the resolver gethostbyname uses, or
+     * comes back as 127.0.0.1 first. A game that looks itself up goes on as
+     * if it had an address (Yuri's Revenge's WOnline screen does), and
+     * Commandos' server prints the first one for the other players to type.
+     * So: its interfaces' IPv4 addresses, the local network's before a VPN's
+     * (a tunnel, point to point) and one it made up (169.254), or loopback. */
+    if (!own) { g_wsa_error = WSAHOST_NOT_FOUND; RET(0, 1); }
     snprintf(he->nm, sizeof he->nm, "%s", self);
     int n = 0;
     struct ifaddrs *ifs = NULL;
     if (getifaddrs(&ifs) == 0) {
-        for (struct ifaddrs *i = ifs; i && n < 8; i = i->ifa_next)
-            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !(i->ifa_flags & IFF_LOOPBACK) && (i->ifa_flags & IFF_UP))
-                memcpy(&he->addr[n++], &((struct sockaddr_in *)i->ifa_addr)->sin_addr, 4);
+        for (int last = 0; last < 2; last++)
+            for (struct ifaddrs *i = ifs; i && n < 8; i = i->ifa_next) {
+                if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP)) continue;
+                struct in_addr ip = ((struct sockaddr_in *)i->ifa_addr)->sin_addr;
+                int second = (i->ifa_flags & IFF_POINTOPOINT) || ntohl(ip.s_addr) >> 16 == 0xA9FE;
+                if (second == last) memcpy(&he->addr[n++], &ip, 4);
+            }
         freeifaddrs(ifs);
     }
     if (!n) he->addr[n++] = htonl(INADDR_LOOPBACK);
@@ -388,6 +462,8 @@ static void w_select(void) {
     int r = poll(pf, (nfds_t)n, ms);
     if (ms) hle_block_end();
     if (r < 0) FAIL(5);
+    for (int j = 0; j < n; j++)                          /* one that was closed: an error, as Winsock's */
+        if (pf[j].revents & POLLNVAL) { g_wsa_error = WSAENOTSOCK; RET(SOCKET_ERROR, 5); }
     uint32_t total = 0, out[3] = { 0, 0, 0 };
     for (int j = 0; j < n; j++) {
         short ev = pf[j].revents;
@@ -403,6 +479,7 @@ static void w_select(void) {
 #define SHIM2(ord, name, fn) { "wsock32.dll#" #ord, fn }, { name, fn }
 const win32hle_shim win32hle_wsock32[] = {
     SHIM2(1111, "EnumProtocolsA", w_EnumProtocolsA),
+    SHIM2(1, "accept", w_accept),
     SHIM2(2, "bind", w_bind),
     SHIM2(3, "closesocket", w_closesocket),
     SHIM2(4, "connect", w_connect),

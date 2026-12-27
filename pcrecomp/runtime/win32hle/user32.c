@@ -229,7 +229,7 @@ uint32_t hle_send(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
 }
 
 /* ---- the queue ---- */
-typedef struct { uint32_t hwnd, message, wParam, lParam, time; int x, y; uint32_t thread; } msg_t;   /* thread: whose queue (0: anyone's) */
+typedef struct { uint32_t hwnd, message, wParam, lParam, time; int x, y; uint32_t thread; int input; } msg_t;   /* thread: whose queue (0: anyone's); input: from the mouse or the keyboard */
 #define QN 1024
 static msg_t g_q[QN];
 static int g_qn;
@@ -247,6 +247,7 @@ static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     win_t *x = W(h == 0xFFFFu ? hle_first_hwnd() : h);   /* HWND_BROADCAST: the top-level windows, the game's */
     q_push_to(h, m, w, l, x ? x->thread : 0);
 }
+static void q_input(uint32_t h, uint32_t m, uint32_t w, uint32_t l) { q_push(h, m, w, l); g_q[g_qn - 1].input = 1; }
 void hle_post_message(uint32_t hwnd, uint32_t message, uint32_t wParam, uint32_t lParam) {
     if (message == WM_QUIT) { g_quit = 1, g_quit_code = wParam; return; }
     q_push(hwnd, message, wParam, lParam);
@@ -334,7 +335,7 @@ static void item_free(win_t *x) {
  * (HCBT_CREATEWND, before WM_NCCREATE); that is how CWnd attaches to an HWND.
  * One hook per type; CallNextHookEx has nothing to chain to in this model. */
 #define HOOK_BASE 0x484B0000u                            /* 'HK' */
-static uint32_t g_hook[16];                              /* indexed by idHook + 1 (WH_MSGFILTER is -1) */
+static uint32_t g_hook[16];                              /* indexed by idHook + 1 (WH_MSGFILTER is -1); the input's are called by look() */
 static void u_SetWindowsHookExA(void) {                  /* (idHook, lpfn, hMod, dwThreadId) */
     int id = (int)A32(0);
     if (id >= -1 && id < 15) { g_hook[id + 1] = A32(1); RET(HOOK_BASE + (uint32_t)(id + 1), 4); }
@@ -501,9 +502,57 @@ static void set_focus(uint32_t h) {
     if (h && W(h)) hle_send(h, WM_SETFOCUS, old, 0);
 }
 
+/* Makes a top-level window the active one: the messages Windows sends it, then
+ * the keyboard focus, to `focus` or, unless something in the window has it
+ * already, to the window. A hidden window can be the active one: MFC makes its
+ * dialogs hidden, and a dialog's first control takes the focus. */
+static void activate(uint32_t h, int app, uint32_t focus) {
+    uint32_t old = g_active;
+    g_active = h;
+    if (old != h) {
+        if (app) hle_send(h, WM_ACTIVATEAPP, 1, 0);
+        hle_send(h, WM_NCACTIVATE, 1, 0);
+        hle_send(h, WM_ACTIVATE, 1, old);
+    }
+    if (!W(h) || g_active != h) return;
+    if (focus) { if (W(focus)) set_focus(focus); }
+    else if (!g_focus || !is_descendant(g_focus, h)) set_focus(h);
+}
+/* SetFocus: the window it is in becomes the active one. The Longest Journey
+ * makes two hidden dialogs, and gives the keyboard back to its own window with
+ * SetActiveWindow: while that only noted the window, an edit box nobody sees
+ * got every key. */
+static void focus_to(uint32_t h) {
+    win_t *top = W(h);
+    if (!top) return;
+    while (top->parent && W(top->parent)) top = W(top->parent);
+    activate(top->hwnd, !g_active, h);
+}
+
 static void notify(win_t *x, uint32_t code) {
     win_t *p = W(x->parent);
     if (p) hle_send(p->hwnd, WM_COMMAND, (x->id & 0xFFFF) | (code << 16), x->hwnd);
+}
+
+/* ---- the input's hooks ----
+ * WH_MOUSE and WH_KEYBOARD see a mouse or key message when the thread looks
+ * at it in its queue, before it gets it; nonzero from the hook throws it away
+ * and the next one is looked at. Jagged Alliance 2 takes all its input this
+ * way (0x0044D690, 0x0044D630), and its window never gets any. */
+#define WH_KEYBOARD 2
+#define WH_MOUSE 7
+static uint32_t input_hook(uint32_t message) {           /* the hook a message goes to first, or 0 */
+    return message >= 0x100u && message <= 0x109u ? g_hook[WH_KEYBOARD + 1] : message >= 0x200u && message <= 0x20Eu ? g_hook[WH_MOUSE + 1] : 0;
+}
+static int hook_takes(uint32_t fn, const msg_t *m, int remove) {
+    uint32_t mark = hle_scratch_mark(), a[3] = { remove ? 0u : 3u /* HC_ACTION, HC_NOREMOVE */, m->wParam, m->lParam };
+    if (m->message >= 0x200u) {                          /* the mouse's: the message, and a MOUSEHOOKSTRUCT */
+        const uint32_t mhs[5] = { (uint32_t)m->x, (uint32_t)m->y, m->hwnd, 1 /* HTCLIENT */, 0 };
+        a[1] = m->message, a[2] = hle_scratch_copy(mhs, sizeof mhs);
+    }
+    int took = hle_call_guest(fn, 3, a) != 0;
+    hle_scratch_release(mark);
+    return took;
 }
 
 /* ---- the queue's reader ----
@@ -518,13 +567,15 @@ static int matches(const msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
     return 1;
 }
 
+static int g_at;                                         /* where in the queue next_message's message was; -1: not from it */
 static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove) {
     deliver_sent();
+    g_at = -1;
     /* drop the dead (messages to destroyed windows) */
     while (g_qn && g_q[0].message == 0xFFFFFFFFu) memmove(g_q, g_q + 1, sizeof g_q[0] * (size_t)--g_qn);
     for (int i = 0; i < g_qn; i++)
         if (matches(&g_q[i], hwnd, lo, hi)) {
-            *out = g_q[i];
+            *out = g_q[i], g_at = i;
             if (remove) memmove(g_q + i, g_q + i + 1, sizeof g_q[0] * (size_t)(--g_qn - i));
             return 1;
         }
@@ -561,18 +612,56 @@ static void put_msg(uint32_t lp, const msg_t *m) {
     MEM32(lp) = m->hwnd, MEM32(lp + 4) = m->message, MEM32(lp + 8) = m->wParam, MEM32(lp + 12) = m->lParam;
     MEM32(lp + 16) = m->time, MEM32(lp + 20) = (uint32_t)m->x, MEM32(lp + 24) = (uint32_t)m->y;
 }
+/* A window comes to lie under a resting mouse, or no longer does (a page of a
+ * menu opens, a box closes): Windows sends a WM_MOUSEMOVE to the one that is
+ * there now, so that the pointer is right before the mouse moves again. The
+ * Longest Journey draws the pointer itself, each of its windows its own, where
+ * the last of these messages said: a scene that came up had none until the
+ * mouse moved. (Its diary pages still have it in the corner until then: they
+ * load their pictures after they are shown, in a loop that throws away every
+ * message, this one too.) */
+static uint32_t g_mouse_over;                            /* where the last mouse message went */
+static int g_mouse_known;                                /* there has been one */
+static void mouse_at_rest(void) {
+    static uint32_t looked;
+    uint32_t now = hle_ticks_ms();
+    if (!g_mouse_known || now - looked < 10) return;
+    looked = now;
+    uint32_t t = g_capture && W(g_capture) ? g_capture : hle_window_at(g_cursor_x, g_cursor_y, NULL, NULL);
+    if (t == g_mouse_over) return;
+    g_mouse_over = t;
+    if (t) hle_input_mouse(WM_MOUSEMOVE, g_cursor_x, g_cursor_y);
+}
 static void pump(void) {
     hle_ws_poll();
     if (g_pump) g_pump();
+    mouse_at_rest();
+}
+/* One look at the queue. The pump (the input, the screen) runs when nothing
+ * waits, and also when all that waits is a WM_PAINT or a timer: on Windows
+ * neither holds up the input, which is read before them. The Longest Journey
+ * throws its messages away while it waits for its loader, so the WM_PAINT of
+ * a window it has not repainted is there at every look; the pump did not run
+ * for the ten seconds of a load, and a click made then was acted on after it. */
+static int look(msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove) {
+    if (!next_message(m, hwnd, lo, hi, 0) || m->message == WM_PAINT || m->message == WM_TIMER) pump();
+    while (next_message(m, hwnd, lo, hi, remove)) {
+        uint32_t hook = m->input && g_at >= 0 ? input_hook(m->message) : 0;
+        if (!hook) return 1;
+        /* out of the queue while its hook has it, which may look at the queue itself */
+        if (!remove) memmove(g_q + g_at, g_q + g_at + 1, sizeof g_q[0] * (size_t)(--g_qn - g_at));
+        if (hook_takes(hook, m, remove)) continue;
+        if (!remove && g_qn < QN) memmove(g_q + 1, g_q, sizeof g_q[0] * (size_t)g_qn++), g_q[0] = *m;
+        return 1;
+    }
+    return 0;
 }
 /* An empty queue with nothing to pump it is the end of a headless loop (the
  * selftests); with a pump, GetMessage waits, giving the machine up. */
 static int wait_message(msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
     for (;;) {
-        if (next_message(m, hwnd, lo, hi, 1)) return 1;
+        if (look(m, hwnd, lo, hi, 1)) return 1;
         if (!g_pump) { memset(m, 0, sizeof *m); m->message = WM_QUIT; return 1; }
-        pump();
-        if (next_message(m, hwnd, lo, hi, 1)) return 1;
         hle_block_begin();
         usleep(1000);
         hle_block_end();
@@ -587,11 +676,7 @@ static void u_GetMessageA(void) {                        /* (msg, hwnd, min, max
 }
 static void u_PeekMessageA(void) {                       /* (msg, hwnd, min, max, remove) */
     msg_t m;
-    int remove = A32(4) & 1;
-    if (!next_message(&m, A32(1), A32(2), A32(3), remove)) {
-        pump();
-        if (!next_message(&m, A32(1), A32(2), A32(3), remove)) RET(0, 5);
-    }
+    if (!look(&m, A32(1), A32(2), A32(3), A32(4) & 1)) RET(0, 5);
     put_msg(A32(0), &m);
     RET(1, 5);
 }
@@ -663,6 +748,16 @@ static int vk_char(uint32_t vk, int shift) {
     default: return 0;
     }
 }
+/* After a WM_PAINT. Windows sends the next one at once, for as long as the
+ * window's procedure does not say that it has painted (BeginPaint,
+ * ValidateRect), and a window may live on that: The Longest Journey's yes/no
+ * box, an MFC dialog, draws the mouse pointer in its WM_PAINT and nowhere else,
+ * and had one that never moved. The built-in procedures do not all say it, so
+ * a window that still has its own counts as painted. */
+static void painted(uint32_t h) {
+    win_t *x = W(h);
+    if (x && x->kind != K_GUEST && x->proc == g_cls[x->cls].proc) x->inval = 0;
+}
 static void u_TranslateMessage(void) {
     uint32_t lp = A32(0), m = MEM32(lp + 4);
     if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
@@ -682,7 +777,7 @@ static void u_DispatchMessageA(void) {
     win_t *x = W(h);
     if (!x) RET(0, 1);
     uint32_t r = call_proc(x->proc, h, m, MEM32(lp + 8), MEM32(lp + 12));
-    if (m == WM_PAINT && (x = W(h)) && x->inval && x->kind != K_GUEST) x->inval = 0;
+    if (m == WM_PAINT) painted(h);
     RET(r, 1);
 }
 
@@ -719,7 +814,39 @@ void (*hle_input_hook)(void);                           /* the input state chang
  * relative axes read it. A cursor that moves counts; one put somewhere
  * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
 static int g_raw_x, g_raw_y;
+/* Double clicks, as Windows makes them: a second press of the same button, on
+ * the same window, within the double-click time (500 ms) and inside the
+ * double-click rectangle (SM_CXDOUBLECLK by SM_CYDOUBLECLK, 4 by 4, around the
+ * first press) comes as WM_xBUTTONDBLCLK to a window whose class has
+ * CS_DBLCLKS, and a third press starts over. Commandos' men run to a place
+ * double-clicked: given two WM_LBUTTONDOWNs they walked there. */
+#define CS_DBLCLKS 0x0008u
+static uint32_t g_dblclk_ms = 500;
+static struct { uint32_t msg, hwnd, at; int x, y; } g_first_press;
+static uint32_t double_click(uint32_t t, uint32_t message, int sx, int sy) {
+    if (message != WM_LBUTTONDOWN && message != WM_RBUTTONDOWN && message != WM_MBUTTONDOWN) return message;
+    uint32_t now = hle_ticks_ms();
+    win_t *x = t ? W(t) : NULL;
+    if (x && (g_cls[x->cls].style & CS_DBLCLKS) && g_first_press.msg == message && g_first_press.hwnd == t &&
+        now - g_first_press.at <= g_dblclk_ms && abs(sx - g_first_press.x) * 2 <= 4 && abs(sy - g_first_press.y) * 2 <= 4) {
+        g_first_press.msg = 0;
+        return message + 2;                              /* WM_xBUTTONDOWN + 2: WM_xBUTTONDBLCLK */
+    }
+    g_first_press.msg = message, g_first_press.hwnd = t, g_first_press.at = now, g_first_press.x = sx, g_first_press.y = sy;
+    return message;
+}
+static void u_GetDoubleClickTime(void) { RET(g_dblclk_ms, 0); }
+static void u_SetDoubleClickTime(void) { g_dblclk_ms = A32(0) ? A32(0) : 500; RET(1, 1); }
+
+/* ClipCursor keeps the pointer inside a rectangle of the screen. */
+static int g_clipped, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
+static void clip_to(int *x, int *y) {
+    if (!g_clipped) return;
+    *x = *x < g_clip_x0 ? g_clip_x0 : *x >= g_clip_x1 ? g_clip_x1 - 1 : *x;
+    *y = *y < g_clip_y0 ? g_clip_y0 : *y >= g_clip_y1 ? g_clip_y1 - 1 : *y;
+}
 void hle_input_mouse(uint32_t message, int sx, int sy) {
+    clip_to(&sx, &sy);
     g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
     uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 1 : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 2
@@ -735,9 +862,11 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
     } else {
         t = hle_window_at(sx, sy, &cx, &cy);
     }
+    g_mouse_over = t, g_mouse_known = 1;
     /* DirectInput hears of it whether or not a window is there to message
      * (a game reading the mouse before its window, or over none of it) */
-    if (t) q_push(t, message, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
+    message = double_click(t, message, sx, sy);
+    if (t) q_input(t, message, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
     if (hle_input_hook) hle_input_hook();
 }
 void hle_input_key(int down, uint32_t vk, uint32_t scan) {
@@ -755,7 +884,7 @@ void hle_input_key(int down, uint32_t vk, uint32_t scan) {
     int ext = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x2C || vk == 0x6F || vk == 0x90 ||
               vk == 0xA3 || vk == 0xA5 || (vk >= 0x5B && vk <= 0x5D);
     uint32_t l = 1u | (scan & 0xFFu) << 16 | (ext ? 1u << 24 : 0) | (alt ? 1u << 29 : 0) | (down ? 0 : 3u << 30);
-    if (t) q_push(t, alt || vk == VK_MENU || vk == 0x79 ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP) : (down ? WM_KEYDOWN : WM_KEYUP), vk, l);
+    if (t) q_input(t, alt || vk == VK_MENU || vk == 0x79 ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP) : (down ? WM_KEYDOWN : WM_KEYUP), vk, l);
     if (hle_input_hook) hle_input_hook();
 }
 void hle_input_cursor(int sx, int sy) { g_cursor_x = sx, g_cursor_y = sy; }
@@ -777,8 +906,8 @@ void hle_input_wheel(int delta) {
     if (!delta) return;
     g_wheel += delta;
     uint32_t t = hle_focus_window();
-    if (t) q_push(t, 0x020A /* WM_MOUSEWHEEL */, (uint32_t)(delta & 0xFFFF) << 16 | (mk_state() & 0xFFFF),
-                  ((uint32_t)(g_cursor_y & 0xFFFF) << 16) | (uint32_t)(g_cursor_x & 0xFFFF));
+    if (t) q_input(t, 0x020A /* WM_MOUSEWHEEL */, (uint32_t)(delta & 0xFFFF) << 16 | (mk_state() & 0xFFFF),
+                   ((uint32_t)(g_cursor_y & 0xFFFF) << 16) | (uint32_t)(g_cursor_x & 0xFFFF));
     if (hle_input_hook) hle_input_hook();
 }
 int hle_input_wheel_total(void) { return g_wheel; }
@@ -1383,7 +1512,7 @@ static uint32_t create_dialog(uint32_t hinst, uint32_t tmpl, uint32_t parent, ui
     uint32_t first = 0;
     for (int i = 0; i < MAX_WIN && !first; i++)
         if (g_win[i].used && g_win[i].parent == h && (g_win[i].style & WS_TABSTOP) && !(g_win[i].style & WS_DISABLED)) first = g_win[i].hwnd;
-    if (hle_send(h, WM_INITDIALOG, first, param) && first && W(first)) set_focus(first);
+    if (hle_send(h, WM_INITDIALOG, first, param) && first && W(first)) focus_to(first);
     if ((d = W(h)) && ((style & WS_VISIBLE) || modal)) {
         d->style |= WS_VISIBLE;
         invalidate(d, 1);
@@ -1436,7 +1565,7 @@ static uint32_t run_modal(uint32_t h) {
                 if (c) q_push(m.hwnd, m.message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, (uint32_t)c, m.lParam);
             }
             if (t) call_proc(t->proc, mm[0], mm[1], mm[2], mm[3]);
-            if (m.message == WM_PAINT && (t = W(m.hwnd)) && t->inval && t->kind != K_GUEST) t->inval = 0;
+            if (m.message == WM_PAINT) painted(m.hwnd);
         }
     }
     uint32_t r = d ? d->dlg_result : 0xFFFFFFFFu;
@@ -1507,7 +1636,7 @@ static int is_dialog_message(uint32_t dlg, msg_t *m) {
         if (c) q_push(m->hwnd, m->message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, (uint32_t)c, m->lParam);
     }
     if (t) call_proc(t->proc, m->hwnd, m->message, m->wParam, m->lParam);
-    if (m->message == WM_PAINT && (t = W(m->hwnd)) && t->inval && t->kind != K_GUEST) t->inval = 0;
+    if (m->message == WM_PAINT) painted(m->hwnd);
     return 1;
 }
 static void u_IsDialogMessageA(void) {                   /* (dlg, msg) */
@@ -1528,6 +1657,24 @@ static void u_GetDlgItemTextA(void) { uint32_t c = dlg_item(A32(0), A32(1)); if 
 static void u_CheckDlgButton(void) { uint32_t c = dlg_item(A32(0), A32(1)); if (c) hle_send(c, 0xF1u, A32(2), 0); RET(c != 0, 3); }
 static void u_IsDlgButtonChecked(void) { uint32_t c = dlg_item(A32(0), A32(1)); RET(c ? hle_send(c, 0xF0u, 0, 0) : 0u, 2); }
 static void u_GetNextDlgTabItem(void) { RET(next_tab(A32(0), A32(1), A32(2) != 0), 3); }
+static void u_GetDlgItemInt(void) {                      /* (dlg, id, &ok, signed) */
+    uint32_t c = dlg_item(A32(0), A32(1)), mark = hle_scratch_mark(), buf = hle_scratch_copy("", 32);
+    uint32_t n = c ? hle_send(c, WM_GETTEXT, 32, buf) : 0;
+    char *s = (char *)hle_ptr(buf), *end = s;
+    long v = n ? strtol(s, &end, 10) : 0;
+    int ok = n && end != s && (A32(3) || v >= 0);
+    hle_scratch_release(mark);
+    if (A32(2)) MEM32(A32(2)) = (uint32_t)ok;
+    RET(ok ? (uint32_t)v : 0u, 4);
+}
+static void u_SetDlgItemInt(void) {                      /* (dlg, id, value, signed) */
+    char s[16];
+    snprintf(s, sizeof s, A32(3) ? "%d" : "%u", A32(2));
+    uint32_t c = dlg_item(A32(0), A32(1)), mark = hle_scratch_mark(), buf = hle_scratch_copy(s, sizeof s);
+    if (c) hle_send(c, WM_SETTEXT, 0, buf);
+    hle_scratch_release(mark);
+    RET(c != 0, 4);
+}
 
 /* ---- classes and windows ---- */
 static void u_RegisterClassA(void) {                     /* WNDCLASSA: style, proc, clsExtra, wndExtra, hinst, icon, cursor, brush, menu, name */
@@ -1583,25 +1730,19 @@ static void u_ShowWindow(void) {
         hle_send(x->hwnd, WM_SHOWWINDOW, (uint32_t)show, 0);
         if ((x = W(A32(0))) && show) invalidate(x, 1);
     }
-    if (x && show && !x->parent && A32(1) != 4 && A32(1) != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
-        uint32_t old = g_active;
-        g_active = x->hwnd;
-        if (old != x->hwnd) {
-            hle_send(x->hwnd, WM_ACTIVATEAPP, 1, 0);
-            hle_send(x->hwnd, WM_NCACTIVATE, 1, 0);
-            hle_send(x->hwnd, WM_ACTIVATE, 1, old);
-            if (!g_focus || !is_descendant(g_focus, x->hwnd)) set_focus(x->hwnd);
-        }
-    }
+    if (x && show && !x->parent && A32(1) != 4 && A32(1) != 8 && g_active != x->hwnd)   /* not SHOWNOACTIVATE / SHOWNA */
+        activate(x->hwnd, 1, 0);
     RET((uint32_t)was, 2);
 }
 static void u_UpdateWindow(void) {
     win_t *x = W(A32(0));
     if (x && x->inval && visible(x)) hle_send(x->hwnd, WM_PAINT, 0, 0);
-    if ((x = W(A32(0))) && x->kind != K_GUEST) x->inval = 0;
-    RET(x != NULL, 1);
+    painted(A32(0));
+    RET(W(A32(0)) != NULL, 1);
 }
 static void u_CloseWindow(void) { RET(W(A32(0)) != NULL, 1); }   /* minimize: nothing to minimize to */
+static void u_IsIconic(void) { RET(0, 1); }                        /* never minimized (see CloseWindow) */
+static void u_UnregisterClassA(void) { RET(1, 2); }
 
 static void u_GetParent(void) { win_t *x = W(A32(0)); RET(x ? (x->parent ? x->parent : x->owner) : 0u, 1); }
 static void u_GetWindow(void) {                          /* (h, cmd) */
@@ -1644,6 +1785,16 @@ static void u_EnumChildWindows(void) {                   /* (parent, proc, lPara
         if (!hle_call_guest(proc, 2, a)) break;
     }
     RET(1, 3);
+}
+static void u_FindWindowExA(void) {                      /* (parent, the child to look after, class, title) */
+    int c = find_class(STR_OR_ATOM(2)), past = !A32(1);
+    for (int i = 0; i < MAX_WIN; i++) {
+        win_t *x = &g_win[i];
+        if (!past) { past = x->used && x->hwnd == A32(1); continue; }
+        if (!x->used || x->parent != A32(0) || (A32(2) && x->cls != c) || (A32(3) && strcmp(x->text, ASTR(3)))) continue;
+        RET(x->hwnd, 4);
+    }
+    RET(0, 4);
 }
 static void u_FindWindowA(void) {                        /* (class, title) */
     int c = find_class(STR_OR_ATOM(0));
@@ -1868,8 +2019,7 @@ static void u_RedrawWindow(void) {                       /* (h, rect, rgn, flags
                 list[n++] = g_win[i].hwnd;
         for (int i = 0; i < n; i++) {
             hle_send(list[i], WM_PAINT, 0, 0);
-            win_t *y = W(list[i]);
-            if (y && y->kind != K_GUEST) y->inval = 0;
+            painted(list[i]);
         }
     }
     RET(1, 4);
@@ -1889,7 +2039,7 @@ static void u_BeginPaint(void) {                         /* (h, &PAINTSTRUCT) */
 static void u_EndPaint(void) { if (A32(1)) hle_gdi_release_dc(MEM32(A32(1))); RET(1, 2); }
 
 /* focus, capture, activation */
-static void u_SetFocus(void) { uint32_t old = g_focus; if (!A32(0) || W(A32(0))) set_focus(A32(0)); RET(old, 1); }
+static void u_SetFocus(void) { uint32_t old = g_focus; if (A32(0)) focus_to(A32(0)); else set_focus(0); RET(old, 1); }
 static void u_GetFocus(void) { RET(g_focus, 0); }
 static void u_SetCapture(void) { uint32_t old = g_capture; g_capture = A32(0); RET(old, 1); }
 static void u_ReleaseCapture(void) {
@@ -1901,8 +2051,17 @@ static void u_ReleaseCapture(void) {
 static void u_GetCapture(void) { RET(g_capture, 0); }
 static void u_GetActiveWindow(void) { RET(g_active, 0); }
 static void u_GetForegroundWindow(void) { RET(g_active, 0); }
-static void u_SetActiveWindow(void) { uint32_t old = g_active; if (W(A32(0))) g_active = A32(0); RET(old, 1); }
-static void u_SetForegroundWindow(void) { if (W(A32(0))) g_active = A32(0); RET(1, 1); }
+static void u_SetActiveWindow(void) {
+    uint32_t old = g_active;
+    win_t *x = W(A32(0));
+    if (x && !x->parent) activate(x->hwnd, !old, 0);
+    RET(old, 1);
+}
+static void u_SetForegroundWindow(void) {
+    win_t *x = W(A32(0));
+    if (x && !x->parent) activate(x->hwnd, !g_active, 0);
+    RET(1, 1);
+}
 static void u_GetDesktopWindow(void) { RET(0x0000FFF0u, 0); }
 
 /* timers */
@@ -1943,6 +2102,7 @@ static void u_GetCursorPos(void) { if (A32(0)) MEM32(A32(0)) = (uint32_t)g_curso
 void (*hle_cursor_hook)(int x, int y);                   /* a host that moves its own pointer */
 static void u_SetCursorPos(void) {
     g_cursor_x = (int)A32(0), g_cursor_y = (int)A32(1);
+    clip_to(&g_cursor_x, &g_cursor_y);
     if (hle_cursor_hook) hle_cursor_hook(g_cursor_x, g_cursor_y);
     RET(1, 2);
 }
@@ -1966,7 +2126,46 @@ static void u_SetCursor(void) {
     g_current_cursor = A32(0);
     RET(previous, 1);
 }
-static void u_ClipCursor(void) { RET(1, 1); }
+static void u_ClipCursor(void) {                         /* (a rectangle of the screen, or NULL: let it go) */
+    uint32_t r = A32(0);
+    int x0 = r ? (int)MEM32(r) : 0, y0 = r ? (int)MEM32(r + 4) : 0, x1 = r ? (int)MEM32(r + 8) : 0, y1 = r ? (int)MEM32(r + 12) : 0;
+    x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0, x1 = x1 > g_screen_w ? g_screen_w : x1, y1 = y1 > g_screen_h ? g_screen_h : y1;
+    g_clipped = x1 > x0 && y1 > y0;                      /* nothing left of it: as if it were let go */
+    if (g_clipped) {
+        g_clip_x0 = x0, g_clip_y0 = y0, g_clip_x1 = x1, g_clip_y1 = y1;
+        int x = g_cursor_x, y = g_cursor_y;
+        clip_to(&x, &y);
+        if ((x != g_cursor_x || y != g_cursor_y) && hle_cursor_hook) hle_cursor_hook(x, y);
+        g_cursor_x = x, g_cursor_y = y;
+    }
+    RET(1, 1);
+}
+static void u_GetClipCursor(void) {
+    if (g_clipped) put_rect(A32(0), g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1);
+    else put_rect(A32(0), 0, 0, g_screen_w, g_screen_h);
+    RET(1, 1);
+}
+/* (flags, dx, dy, data, extra): as if the mouse had done it. An absolute
+ * place counts the screen as 65536 across and down. */
+static void u_mouse_event(void) {
+    uint32_t f = A32(0);
+    int x = g_cursor_x, y = g_cursor_y;
+    if (f & 0x0001u) {                                   /* MOUSEEVENTF_MOVE, and _ABSOLUTE */
+        if (f & 0x8000u) x = (int)((uint64_t)A32(1) * (uint32_t)g_screen_w >> 16), y = (int)((uint64_t)A32(2) * (uint32_t)g_screen_h >> 16);
+        else x += (int)A32(1), y += (int)A32(2);
+        x = x < 0 ? 0 : x >= g_screen_w ? g_screen_w - 1 : x, y = y < 0 ? 0 : y >= g_screen_h ? g_screen_h - 1 : y;
+        if (hle_cursor_hook) hle_cursor_hook(x, y);
+        hle_input_mouse(WM_MOUSEMOVE, x, y);
+    }
+    if (f & 0x0002u) hle_input_mouse(WM_LBUTTONDOWN, x, y);
+    if (f & 0x0004u) hle_input_mouse(WM_LBUTTONUP, x, y);
+    if (f & 0x0008u) hle_input_mouse(WM_RBUTTONDOWN, x, y);
+    if (f & 0x0010u) hle_input_mouse(WM_RBUTTONUP, x, y);
+    if (f & 0x0020u) hle_input_mouse(WM_MBUTTONDOWN, x, y);
+    if (f & 0x0040u) hle_input_mouse(WM_MBUTTONUP, x, y);
+    if (f & 0x0800u) hle_input_wheel((int)A32(3));
+    RETV(5);
+}
 static void u_MapVirtualKeyA(void) {                     /* (code, type) */
     static const uint8_t scan_of[256] = {
         [0x08] = 0x0E, [0x09] = 0x0F, [0x0D] = 0x1C, [0x10] = 0x2A, [0x11] = 0x1D, [0x12] = 0x38, [0x1B] = 0x01, [0x20] = 0x39,
@@ -1980,7 +2179,10 @@ static void u_MapVirtualKeyA(void) {                     /* (code, type) */
     uint32_t code = A32(0), type = A32(1);
     if (type == 0) RET(scan_of[code & 0xFF], 2);         /* VK -> scan */
     if (type == 1) { for (int i = 0; i < 256; i++) if (scan_of[i] == code && code) RET((uint32_t)i, 2); RET(0, 2); }   /* scan -> VK */
-    if (type == 2) RET((uint32_t)vk_char(code, 0) & 0xFFu, 2);   /* VK -> char */
+    /* VK -> its character, unshifted: a letter's is its capital, whatever the
+     * Shift and Caps Lock (Commandos looks its shortcut keys up as 'C', 'S',
+     * 'H': given 'c' it found none, and they did nothing) */
+    if (type == 2) RET(code >= 'A' && code <= 'Z' ? code : (uint32_t)vk_char(code, 0) & 0xFFu, 2);
     RET(0, 2);
 }
 static void u_GetKeyNameTextA(void) {                    /* (lParam, buf, n) */
@@ -2013,7 +2215,34 @@ static void u_CharUpperA(void) { uint32_t s = A32(0); if (s < 0x10000u) RET(s >=
 static void u_CharLowerA(void) { uint32_t s = A32(0); if (s < 0x10000u) RET(s >= 'A' && s <= 'Z' ? s + 32 : s, 1); for (char *p = ASTR(0); *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; RET(s, 1); }
 static void u_RegisterHotKey(void) { RET(1, 4); }
 static void u_UnregisterHotKey(void) { RET(1, 2); }
-static void u_TranslateAcceleratorA(void) { RET(0, 3); }
+/* A table's handle is the address of its entries: a RT_ACCELERATOR resource,
+ * in guest memory already, 8 bytes an entry (flags, key, command, padding),
+ * the last one with 0x80 in its flags. A command goes to the window at once,
+ * with 1 in the high word: MFC's frames take all their keys this way. */
+#define NO_ACCELERATORS 0x1C000005u
+static void u_LoadAcceleratorsA(void) {                  /* (hinst, name) */
+    uint32_t r = hle_find_resource(A32(0), A32(1), 9), t = r ? hle_resource_data(A32(0), r, NULL) : 0;
+    RET(t ? t : NO_ACCELERATORS, 2);                     /* nonzero: games treat NULL as fatal */
+}
+static void u_TranslateAcceleratorA(void) {              /* (hwnd, table, &MSG) */
+    win_t *x = W(A32(0));
+    uint32_t t = A32(1), m = A32(2), msg = m ? MEM32(m + 4) : 0, key = m ? MEM32(m + 8) : 0;
+    int virt = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if (!x || !t || t == NO_ACCELERATORS || (!virt && msg != WM_CHAR && msg != WM_SYSCHAR)) RET(0, 3);
+    /* FVIRTKEY 1, FSHIFT 4, FCONTROL 8, FALT 0x10; a character has Shift and Ctrl in it */
+    uint32_t held = (uint32_t)virt | (virt && (g_keys[VK_SHIFT] & 0x80) ? 4u : 0u) | (virt && (g_keys[VK_CONTROL] & 0x80) ? 8u : 0u) |
+                    (g_keys[VK_MENU] & 0x80 ? 0x10u : 0u);
+    for (;; t += 8) {
+        uint32_t f = MEM16(t), cmd = MEM16(t + 4);
+        if (MEM16(t + 2) == key && (f & (virt ? 0x1Du : 0x11u)) == held) {
+            if (x->style & WS_DISABLED) RET(1, 3);
+            if (cmd >= 0xF000u) hle_send(x->hwnd, WM_SYSCOMMAND, cmd, 0x10000u);
+            else hle_send(x->hwnd, WM_COMMAND, cmd | 0x10000u, 0);
+            RET(1, 3);
+        }
+        if (f & 0x80u) RET(0, 3);
+    }
+}
 static void u_WinHelpA(void) { RET(0, 4); }
 static void u_WaitForInputIdle(void) { RET(0, 2); }
 static void u_MessageBeep(void) { RET(1, 1); }
@@ -2030,6 +2259,24 @@ static void m_ret1_2(void) { RET(1, 2); }
 static void m_ret0_5(void) { RET(0, 5); }
 
 /* GetSystemMetrics: the screen is the game's display mode. */
+/* The few SystemParametersInfo actions games ask: the work area (the screen),
+ * the screen saver and the Win9x "screen saver running" switch that kept
+ * Ctrl-Alt-Del and Alt-Tab away. Anything else succeeds without changing. */
+static void u_SystemParametersInfoA(void) {              /* (action, param, pv, winini) */
+    uint32_t a = A32(0), pv = A32(2);
+    switch (a) {
+    case 0x30:                                           /* SPI_GETWORKAREA */
+        if (pv) MEM32(pv) = 0, MEM32(pv + 4) = 0, MEM32(pv + 8) = (uint32_t)g_screen_w, MEM32(pv + 12) = (uint32_t)g_screen_h;
+        break;
+    case 0x10: case 0x0E: case 0x72: case 0x50: case 0x51: case 0x52: case 0x53: case 0x54:
+        if (pv) MEM32(pv) = 0;                           /* screen saver active / timeout, power off: no */
+        break;
+    case 0x61:                                           /* SPI_SETSCREENSAVERRUNNING: the old value */
+        if (pv) MEM32(pv) = 0;
+        break;
+    }
+    RET(1, 4);
+}
 static void u_GetSystemMetrics(void) {
     switch (A32(0)) {
     case 0: case 16: case 78: RET((uint32_t)g_screen_w, 1);   /* SM_CXSCREEN, CXFULLSCREEN, CXVIRTUALSCREEN */
@@ -2160,7 +2407,6 @@ static void u_LoadBitmapA(void) {                        /* (hinst, name) */
     uint32_t hb = load_bitmap(A32(0), A32(1), 0);
     RET(hb ? hb : 0x1C000004u, 2);
 }
-static void u_LoadAcceleratorsA(void){ RET(0x1C000005u, 2); }  /* nonzero: games treat NULL as fatal */
 /* ---- menus ----
  * A menu is a flat list of items; a popup item carries a submenu handle. Menus
  * are not drawn (no menu bar on the surface yet), but a game queries and edits
@@ -2226,6 +2472,29 @@ static void u_InsertMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(
 static void u_ModifyMenuA(void)     { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it) { it->flags = A32(2) & ~(MF_BYPOSITION | MF_END); if (!(A32(2) & MF_POPUP) && ASTR(4)) snprintf(it->text, sizeof it->text, "%s", ASTR(4)); } RET(it ? 1u : 0u, 5); }
 static void u_DeleteMenu(void)      { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it && m) { int i = (int)(it - m->it); memmove(&m->it[i], &m->it[i + 1], (size_t)(m->n - i - 1) * sizeof *it); m->n--; } RET(it ? 1u : 0u, 3); }
 static void u_RemoveMenu(void)      { u_DeleteMenu(); }
+/* (menu, item, by position, &MENUITEMINFOA): cbSize, fMask, fType, fState, wID,
+ * hSubMenu, hbmpChecked, hbmpUnchecked, dwItemData, dwTypeData, cch */
+static void u_GetMenuItemInfoA(void) {
+    menu_t *m = MENU(A32(0));
+    mitem *it = NULL;
+    if (m && A32(2)) { int p = (int)A32(1); it = p >= 0 && p < m->n ? &m->it[p] : NULL; }
+    else if (m) it = menu_find(m, A32(1), 0);
+    uint32_t mi = A32(3);
+    if (!it || !mi) RET(0, 4);
+    uint32_t mask = MEM32(mi + 4);
+    if (mask & 0x01u) MEM32(mi + 12) = it->flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED);   /* MIIM_STATE */
+    if (mask & 0x02u) MEM32(mi + 16) = it->id;                                               /* MIIM_ID */
+    if (mask & 0x04u) MEM32(mi + 20) = it->sub;                                              /* MIIM_SUBMENU */
+    if (mask & 0x08u) MEM32(mi + 24) = MEM32(mi + 28) = 0;                                   /* MIIM_CHECKMARKS */
+    if (mask & 0x20u) MEM32(mi + 32) = 0;                                                    /* MIIM_DATA */
+    if (mask & 0x10u) {                                                                      /* MIIM_TYPE */
+        MEM32(mi + 8) = it->flags & MF_SEPARATOR;
+        uint32_t n = (uint32_t)strlen(it->text), cap = MEM32(mi + 40), out = MEM32(mi + 36);
+        if (out && cap) { uint32_t k = n < cap - 1 ? n : cap - 1; memcpy(hle_ptr(out), it->text, k); MEM8(out + k) = 0; }
+        MEM32(mi + 40) = n;
+    }
+    RET(1, 4);
+}
 static void u_GetMenuItemCount(void){ menu_t *m = MENU(A32(0)); RET(m ? (uint32_t)m->n : 0xFFFFFFFFu, 1); }
 static void u_GetSubMenu(void)      { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? m->it[p].sub : 0u, 2); }
 static void u_GetMenuItemID(void)   { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? (m->it[p].sub ? 0xFFFFFFFFu : m->it[p].id) : 0xFFFFFFFFu, 2); }
@@ -2283,16 +2552,6 @@ static void u_UnionRect(void) {
 }
 static void u_AdjustWindowRect(void)   { RET(1, 3); }    /* no non-client area here */
 static void u_AdjustWindowRectEx(void) { RET(1, 4); }
-
-/* text: one fixed-pitch measure for everything (the game draws its own) */
-static void u_DrawTextA(void) {                          /* (hdc, text, n, rect, format) */
-    const char *s = ASTR(1);
-    int n = (int)A32(2);
-    uint32_t r = A32(3);
-    if (n < 0) n = s ? (int)strlen(s) : 0;
-    if (r && (A32(4) & 0x400u)) MEM32(r + 8) = MEM32(r) + (uint32_t)(n * 6), MEM32(r + 12) = MEM32(r + 4) + 13;   /* DT_CALCRECT */
-    RET(13, 5);
-}
 
 /* wsprintfA is cdecl: the caller pops, so only the return address goes. */
 static void u_wsprintfA(void) {
@@ -2370,7 +2629,7 @@ const win32hle_shim win32hle_user32[] = {
     { "EqualRect", u_EqualRect },
     { "IsRectEmpty", u_IsRectEmpty }, { "IntersectRect", u_IntersectRect }, { "UnionRect", u_UnionRect },
     { "AdjustWindowRect", u_AdjustWindowRect }, { "AdjustWindowRectEx", u_AdjustWindowRectEx },
-    { "FindWindowA", u_FindWindowA }, { "LoadIconA", u_LoadIconA }, { "LoadCursorA", u_LoadCursorA },
+    { "FindWindowA", u_FindWindowA }, { "FindWindowExA", u_FindWindowExA }, { "LoadIconA", u_LoadIconA }, { "LoadCursorA", u_LoadCursorA },
     { "LoadImageA", u_LoadImageA }, { "LoadBitmapA", u_LoadBitmapA }, { "LoadAcceleratorsA", u_LoadAcceleratorsA },
     { "LoadMenuA", u_LoadMenuA }, { "TranslateAcceleratorA", u_TranslateAcceleratorA },
     { "CreateMenu", u_CreateMenu }, { "CreatePopupMenu", u_CreatePopupMenu }, { "DestroyMenu", u_DestroyMenu },
@@ -2383,6 +2642,7 @@ const win32hle_shim win32hle_user32[] = {
     { "GetCursor", u_GetCursor }, { "OpenClipboard", u_OpenClipboard }, { "CloseClipboard", u_CloseClipboard },
     { "EmptyClipboard", u_EmptyClipboard }, { "SetClipboardData", u_SetClipboardData }, { "GetClipboardData", u_GetClipboardData },
     { "SetCursor", u_SetCursor }, { "ShowCursor", u_ShowCursor }, { "ClipCursor", u_ClipCursor },
+    { "GetClipCursor", u_GetClipCursor }, { "mouse_event", u_mouse_event },
     { "GetCursorPos", u_GetCursorPos }, { "SetCursorPos", u_SetCursorPos },
     { "GetDesktopWindow", u_GetDesktopWindow }, { "GetParent", u_GetParent }, { "GetWindow", u_GetWindow },
     { "GetTopWindow", u_GetTopWindow }, { "EnumChildWindows", u_EnumChildWindows },
@@ -2398,6 +2658,7 @@ const win32hle_shim win32hle_user32[] = {
     { "SetWindowLongA", u_SetWindowLongA }, { "GetWindowLongA", u_GetWindowLongA },
     { "GetWindowContextHelpId", u_GetWindowContextHelpId }, { "GetMenu", u_GetMenu },
     { "GetSystemMetrics", u_GetSystemMetrics }, { "GetClientRect", u_GetClientRect },
+    { "GetDoubleClickTime", u_GetDoubleClickTime }, { "SetDoubleClickTime", u_SetDoubleClickTime },
     { "GetWindowRect", u_GetWindowRect }, { "ClientToScreen", u_ClientToScreen },
     { "ScreenToClient", u_ScreenToClient }, { "MapWindowPoints", u_MapWindowPoints },
     { "WindowFromPoint", u_WindowFromPoint }, { "ChildWindowFromPoint", u_ChildWindowFromPoint },
@@ -2423,6 +2684,9 @@ const win32hle_shim win32hle_user32[] = {
     { "EndDialog", u_EndDialog }, { "IsDialogMessageA", u_IsDialogMessageA }, { "IsDialogMessage", u_IsDialogMessageA },
     { "GetDlgItem", u_GetDlgItem }, { "GetDlgCtrlID", u_GetDlgCtrlID }, { "SendDlgItemMessageA", u_SendDlgItemMessageA },
     { "SetDlgItemTextA", u_SetDlgItemTextA }, { "GetDlgItemTextA", u_GetDlgItemTextA },
+    { "GetDlgItemInt", u_GetDlgItemInt }, { "SetDlgItemInt", u_SetDlgItemInt },
+    { "IsIconic", u_IsIconic }, { "UnregisterClassA", u_UnregisterClassA },
+    { "GetMenuItemInfoA", u_GetMenuItemInfoA }, { "SystemParametersInfoA", u_SystemParametersInfoA },
     { "CheckDlgButton", u_CheckDlgButton }, { "IsDlgButtonChecked", u_IsDlgButtonChecked },
     { "GetNextDlgTabItem", u_GetNextDlgTabItem },
     { "SetTimer", u_SetTimer }, { "KillTimer", u_KillTimer },
@@ -2438,6 +2702,6 @@ const win32hle_shim win32hle_user32[] = {
     { "ImmGetContext", m_ret0_1 }, { "ImmAssociateContext", m_ret0_2 }, { "ImmNotifyIME", m_ret0_4 },
     { "ImmSetOpenStatus", m_ret1_2 }, { "ImmGetCompositionStringA", m_ret0_4 }, { "ImmGetCandidateListA", m_ret0_4 },
     { "ImmReleaseContext", m_ret1_2 },
-    { "DrawTextA", u_DrawTextA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
+    { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
     { 0, 0 }
 };

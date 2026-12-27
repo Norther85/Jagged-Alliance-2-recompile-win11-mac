@@ -92,6 +92,25 @@ int main(void) {
         chdir(cwd);
     }
 
+    /* A file another program makes (nothing here says hle_path_changed): the
+     * kept listing does not have it, and is made again once it is 2 s old. */
+    char late_file[600];
+    snprintf(late_file, sizeof late_file, "%s/late.txt", dir);
+    CHECK("a name not in the folder", !hle_host_path("C:\\dir\\late.txt", path, sizeof path));
+    CHECK("made behind the listing's back", put_file(late_file, "late"));
+    usleep(2100 * 1000);
+    CHECK("found once the listing is old", hle_host_path("C:\\dir\\LATE.TXT", path, sizeof path) && strstr(path, "/dir/late.txt"));
+    /* A folder that may be entered but not listed: its files are still found. */
+    if (geteuid() != 0) {
+        chmod(dir, 0300);
+        hle_path_changed();
+        CHECK("a file in a folder that cannot be listed", hle_host_path("C:\\dir\\late.txt", path, sizeof path));
+        CHECK("and one that is not there", !hle_host_path("C:\\dir\\none.txt", path, sizeof path));
+        chmod(dir, 0700);
+        hle_path_changed();
+    }
+    unlink(late_file);
+
     hle_set_overlay(NULL, NULL);
     hle_set_drive('C', NULL);
     unlink(game_file); unlink(mod_file); unlink(child_file); unlink(outside_file);

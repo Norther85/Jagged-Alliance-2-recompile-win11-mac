@@ -2,7 +2,8 @@
 
 The goal: Jagged Alliance 2 (GOG build 4) as native code, built and installed
 in one step on Windows 11, the way the Desperados and Commandos projects did
-it; then the Mac port. This file is the state of that and what was learned.
+it; then the Mac port, which now runs and is ahead (below). This file is the
+state of that and what was learned.
 
 ## The game, identified (done)
 
@@ -220,6 +221,152 @@ Not yet reached because of this bug: playing a mission, saving and
 loading. Not yet heard at all: Miles sound and the Smacker intro movie
 (`INTRO\SplashScreen.smk`; the menu music `MUSIC\menumix1.wav` is looked
 up).
+
+## The Mac port (runs)
+
+`./build-mac.sh` makes `ja2-recomp/build-mac/Jagged Alliance 2.app`: the same
+lifted C on pcrecomp's `win32hle` instead of `native32`, with
+`ja2-recomp/mac/port.c` as the whole host. `cb_tramp` and the stand-in
+DirectDraw surfaces are not in it, so neither are the bugs above.
+
+### Checked, and how
+
+On an Apple M4 with macOS 26, by a script that sent clicks and keys and whose
+pictures were looked at (2026-12-27): the Sir-Tech splash and the intro movies,
+the main menu with its music, the settings of a new game, the laptop, hiring a
+mercenary (voice and subtitles), the landing in Omerta (A9), walking and
+scrolling, the first turn-based fight (right button to aim, a shot fired: 9
+rounds, then 8), saving, loading from the map and from the main menu, and a clean
+quit. A recording of the sound has the shape of `MUSIC\MENUMIX1.WAV` (0.997 to
+0.999) and does not clip. The save made on Windows is listed and is not touched:
+the game's folder is only read, and what the game writes goes to its own folder
+(`~/Library/Application Support/Jagged Alliance 2` for the app). Loading, walking,
+the fight and saving were done again with the optimised build.
+
+`build-mac.sh` was run in a new copy of the project with nothing but GOG's installer
+in `cd/`: it unpacked, lifted, built, made the app, and its smoke test had every
+import answered, sound and the right pictures. That took 12 minutes with `--quick`
+on a network folder; signing the app is 3 of them there, because `codesign` reads
+the game at about 5 MB/s from a network folder (reading the files beforehand does
+not help).
+
+The C lifted on the Mac is the C lifted on Windows: none of the 15,823 functions
+differs, also with the lifter's changes from Commandos.
+
+Not checked: anything past the first map, the end of the game, an Intel Mac.
+
+### What the game asks for
+
+- **Input**: only through its two hooks, set in `sub_0044D860`: `WH_KEYBOARD`
+  0x0044D630 and `WH_MOUSE` 0x0044D690, which takes messages 0x200 to 0x205 but
+  not 0x203 (a double click) and returns 1. `win32hle` had neither hook.
+- **Start**: WinMain (`sub_00467EB0`) looks for a window of its own class
+  (`FindWindowExA`), and with one it brings that to the front and ends. Then
+  `PeekMessage`, or the game's loop `sub_00404080`.
+- **Sound** (Miles 6.0f): `sub_0046D840` asks for 16 channels and for
+  DirectSound; `sub_0046DA00` opens 44100/16/2 and reads
+  `AIL_digital_configuration` (a name with "emulated" in it makes it use waveOut);
+  `sub_0046E400` goes through the 3D providers and asks each for "EAX environment
+  selection" (-1: it has none). `AILSOUNDINFO`, by `sub_0046D730`: format, data,
+  length, rate, bits, channels, samples, block size, image. Dungeon Siege's
+  `mss6.c`, where part of the Miles code comes from, has another order at +12 to
+  +20: to be checked there.
+- **Movies**: `sub_00528C30` gives `SmackOpen` a file handle, not a name
+  (0xFF000: the archive's own handle, set to where the movie starts by
+  `sub_0046B100`). `sub_00528A70` plays, `SmackGoto(smk, 0)` loops. The archive
+  has eleven SMK2 movies, 640x480 at 15 pictures a second, the splash at 30.
+- **Files**: each file is first looked for loose, up to three times, before the
+  archives: `BINARYDATA\ITEMDESC.EDT` 702 times before the menu.
+  `BINARYDATA\ja2bin.dat` is opened to read with `OPEN_ALWAYS`.
+- **The hot functions**: `sub_0041B1B0` (RenderWorld) and `sub_004184D0`
+  (RenderTiles); `sub_00452040` puts the picture on the screen.
+
+### What was wrong on the way
+
+- **"RUNTIME ERROR" after the splash**: `create_file` made a new, empty file for
+  `OPEN_ALWAYS` in the folder the game writes to, and that hid the real
+  `ja2bin.dat`. A file that is there is now opened.
+- **7 s to the menu, now 4**: every lookup of a file that is not there went to
+  the disk, here a network folder. `hle_path.c` now answers from its list of the
+  folder, and looks again if the list is older than 2 s.
+- **29 to 40% of a core, now 23%**: the lifted C was compiled with `-O0`, the
+  toolkit's default. With `PCRECOMP_GEN_OPT` (on here), in a window at 100
+  pictures a second, of one core:
+
+  | | -O0 | -O2 | -O2 and fsr |
+  |---|---|---|---|
+  | main menu | 28.6% | 23.9% | |
+  | the map, still | 34.7% | 25.0% | 23.2% |
+  | the map, scrolling | 40.0% | 24.6% | |
+
+  It costs time to build: 7 minutes for the 41 files, two at a time, where -O0
+  takes one minute. clang needs up to 2 GB for one file, so the build runs one
+  file for every 4 GB of memory; with a job for every core this Mac ran out of
+  memory and then of disk. A run with no window has no pace and always takes a
+  whole core: it says nothing about the load.
+
+### The fsr scaling
+
+The game draws 640x480 and nothing else. For a sharper window
+`runtime/win32hle/screen_fsr.m` scales its picture with AMD's FSR 1 (MIT) in
+Metal: under 1 ms of the graphics chip for 1440x1080, and no more of the
+processor. It is what the Mac port starts with (`.scale` in `mac/port.c`).
+Compared on pictures of the map, the panel and the load screen with sharp, smooth
+and FSR in two steps (which overdoes the grain of the ground). It shows no more
+of the map: a real higher resolution would mean patching the game's screens.
+Windows has it not: `runtime/present/present_d3d.c` would need the same two
+shaders in HLSL.
+
+### The picture's settings
+
+The Windows presenter has them on F10; the Mac had only F11 and F12, and no menu. Now, in
+`apphost.c` and `menubar.m`, for every Mac port: the same menu on Cmd+comma (F10 is a Mac's
+mute key) and in the top bar under Picture, with the scaling, vivid color (F9) and full
+screen, all kept in `ja2.window`. Checked by a script in a real window, with keys as the
+keyboard sends them: each acts once, in a window and in full screen, and the next start
+has them. What it took:
+
+- **The game stood still behind an open top-bar menu**: AppKit keeps the thread that
+  opened it, and that thread had the machine. Its 10 ms timer ran 0 times in 3 s. The
+  machine is now given up meanwhile: 300 times, as in play.
+- **Ctrl+Cmd+F** is SDL's own menu item. A second one in our menu was a matter of luck, so
+  ours has no shortcut; `screen.c` sees any change of full screen (the green button too),
+  remembers it and takes the mouse back, which Ctrl+Cmd had let go.
+- With Cmd held a key no longer reaches the game (Cmd+H was an H).
+- Vivid works each 16-bit color out once: 0.1 ms a picture, not 0.6 (6% of a core).
+
+### Changes in this copy of pcrecomp
+
+For the other projects and for upstream:
+
+- 46 files of `win32hle`, `macport` and the lifter are from the Commandos copy,
+  the newest. Not taken: `native32.c` and `eh32.c`, changed on both sides (three
+  conflicts, base `5bf0c58`). **That merge is for a session on Windows**, where
+  it can be built and tried.
+- `win32hle/mss.c`: 42 more Miles calls (samples with 3D, providers, waveOut,
+  named files), and streams read with `pread`: two streams on one archive's
+  handle moved each other's place. Commandos can have that too.
+- `win32hle/smack.c`: Smacker, on ffmpeg.
+- `win32hle/user32.c`: `WH_MOUSE` and `WH_KEYBOARD`, `ClipCursor`,
+  `FindWindowExA`, `mouse_event`. `kernel32.c`: `VirtualLock`, `VirtualUnlock`.
+- `win32hle/kernel32_ext.c`, `hle_path.c`: the two file changes above.
+- `win32hle/screen_fsr.m`, `screen.c`: fsr. `menubar.m`, `apphost.c`, `screen.c`: the
+  picture's settings above, and `--look`. In a `--control` file: `rclick X Y`,
+  `shown FILE`, `press KEYS`, `bar MENU/ITEM`.
+- `cmake/pcrecomp_gen.cmake`, `pcrecomp_hle.cmake`: the optimised build and its
+  limit on jobs.
+- `run_lift.py` (from Commandos) replaces only the C files that differ, so a lift
+  that changes nothing compiles nothing.
+
+### Later
+
+- Windows: build it again (not done since these changes; `recomp_types.h` is the
+  one Commandos builds with there), the merge above, then the open bug. The Mac
+  runs the same C, so a crash there is in the host, not in the lift.
+- A real higher resolution, as our own patches to the exe.
+- Bugs of the original game: JA2 Stracciatella's changelog lists what it fixed
+  ("Bugfix (vanilla)"). Its code cannot be copied here: the licence of the 2004
+  source is not for commercial use, and this project's is MIT.
 
 ## Lessons carried from the other projects
 

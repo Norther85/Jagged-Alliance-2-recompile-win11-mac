@@ -165,6 +165,10 @@ void  hle_block_begin(void);
 void  hle_block_end(void);
 /* Inside a shim: hand the machine to a waiting thread, if any. */
 void  hle_yield(void);
+/* How deep this thread's claims nest, and back to an outer depth, for a host
+ * that longjmps out of hle_call_guest (guest C++ exceptions). */
+int   hle_mach_depth(void);
+void  hle_mach_unwind(int depth);
 
 /* ---- user32 message queue, host-callable ----
  * So the optional SDL present/input layer can inject translated events, and a
@@ -242,11 +246,42 @@ int      hle_handle_type(uint32_t h);
 int      hle_handle_close(uint32_t h);                /* 1 if it was a handle */
 void     hle_handle_set_closer(int type, void (*fn)(void *));
 
+/* ---- Miles (mss.c) ----
+ * hle_mss_waveout_only: AIL_waveOutOpen fails unless the game has asked for
+ * waveOut (DIG_USE_WAVEOUT), as on a machine without DirectSound. For a game
+ * whose own code reaches into Miles' DirectSound driver (Commandos does, in
+ * that mode only), so that it takes its waveOut path, all public API. */
+extern int hle_mss_waveout_only;
+
+/* ---- a CD in the drive (cdrom.c) ----
+ * A disc folder (tools/macport/disc.py) mounted as a CD-ROM drive: kernel32
+ * reports the letter as DRIVE_CDROM with the disc's label and serial, and the
+ * audio tracks play from the image (runtime/cdda) into the host's sound.
+ * Positions are ms from sector 0; a track's range from hle_cd_track_ms. */
+int         hle_cdrom_mount(char letter, const char *disc_dir);   /* 0: no disc.json there */
+int         hle_cdrom_is(char letter);
+char        hle_cdrom_letter(void);                                /* 0: no CD */
+const char *hle_cdrom_label(void);
+uint32_t    hle_cdrom_serial(void);
+int         hle_cd_tracks(void);                                   /* 0: no audio */
+int         hle_cd_track_audio(int track);
+int         hle_cd_track_ms(int track, uint32_t *start_ms, uint32_t *end_ms);
+void        hle_cd_play_ms(uint32_t from_ms, uint32_t to_ms);
+void        hle_cd_stop(void);
+void        hle_cd_resume(void);
+int         hle_cd_playing(void);
+uint32_t    hle_cd_position_ms(void);
+void        hle_cd_volume(float gain);                             /* 0..1 */
+
 /* ---- paths (hle_path.c) ----
  * Guest (Windows) paths to host paths: drive letters map to host directories
  * (Z: is /), either slash separates, and components match without case.
  * hle_host_path returns 1 when the path exists. */
 void hle_set_drive(char letter, const char *host_root);
+/* The guest's user profile: My Documents and the other shell folders
+ * (SHGetFolderPathA), under host_dir, seen as drive U:. apphost sets it to
+ * <write folder>/User. */
+void hle_set_profile(const char *host_dir);
 int  hle_host_path(const char *guest, char *out, size_t n);
 /* A mod's folder over the game's: reads look in overlay first, writes go
  * there, directory listings show both (hle_path.c). NULL turns it off. */
@@ -265,9 +300,14 @@ extern void (*hle_on_exit)(int code);              /* run by ExitProcess before 
 void  hle_exit(int code);                          /* flush and leave, once */
 uint32_t hle_thread_id(void);                      /* GetCurrentThreadId's answer for this thread */
 int   hle_thread_done(uint32_t h);                 /* a CreateThread handle's thread has ended */
+int   hle_thread_priority(void);                   /* what the guest set this thread's priority to; 0 is normal */
 uint32_t hle_thread_id_new(void);                  /* an id for a thread about to start (CreateThread's) */
 void     hle_thread_id_adopt(uint32_t tid);        /* that thread, first thing: this is its id */
+int      hle_thread_suspended(void);               /* SuspendThread was called on this thread */
 uint32_t hle_ticks_ms(void);                       /* GetTickCount */
+void hle_sleep_us(uint64_t us);                    /* sleep, and wake on time (macOS: no timer coalescing) */
+void hle_pace_vblank(void);                         /* HLE_PACETRACE: a wait for the vertical blank */
+unsigned hle_dd_seq(void);                          /* bumped when the primary may have changed */
 void *hle_alloc(uint32_t n);                       /* a zeroed heap block (HeapFree-able), in guest memory */
 void  hle_free(void *p);
 void  hle_enter_cs(uint32_t cs);                   /* a guest CRITICAL_SECTION */
@@ -325,6 +365,7 @@ extern const win32hle_shim win32hle_dinput[];         /* DirectInput: the system
 /* The primary surface, for a presenter: 0 until there is one. seq changes
  * when its pixels or palette may have. */
 int  hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);
+uint32_t hle_dd_new_surface(int w, int h, int bpp);   /* an offscreen surface object; bpp 0: the display's */
 void hle_dd_mode(int *w, int *h, int *bpp);
 extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or palette changed (a blit, an Unlock, a Flip) */
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
@@ -337,6 +378,7 @@ int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer
 extern uint32_t (*hle_dd_surface_qi_hook)(uint32_t surface, const uint8_t *iid);
 /* The same for IDirectDraw::QueryInterface (IDirect3D3, say). */
 extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
+void hle_amstream_register_com(void);                /* CoCreateInstance(CLSID_AMMultiMediaStream): movies (amstream.c) */
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
@@ -348,6 +390,8 @@ void hle_audio_stream_close(int id);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
+extern const win32hle_shim win32hle_smack[];          /* smackw32 on ffmpeg (smack.c; no movie opens without it) */
+extern int hle_bink_version;                          /* the binkw32.dll the game was built for: 0 any 1.x, 8 for 0.8 (1999) */
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);
@@ -370,17 +414,23 @@ extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int
  * get the 2x sub-rect changed since last call. Returns 1 if HD is live. */
 extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int h,
                                       uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
-int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
+int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer, on a Mac fsr: 0 if unknown */
 void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */
+void hle_screen_vivid(int on);             /* more color and contrast, the Windows presenter's F9; the host has the key */
+int  hle_screen_is_vivid(void);
+uint32_t hle_screen_vivid_pixel(uint32_t xrgb);
 extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* F11/F12 changed them */
 void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
 void hle_screen_confine(int on);           /* hold the mouse in the picture while focused (default on) */
+void hle_screen_let_go(void);              /* let go of it until a click in the window, as Ctrl+Cmd does */
+void hle_screen_shown(const char *file);    /* the next picture as the window shows it, scaled and all, to a .bmp (a test's) */
 const char *hle_screen_settings(int *bars, int *fullscreen);   /* the scaling now; bars and fullscreen if asked */
 /* A popup menu over the picture, the kind the Windows presenter opens on F10:
  * at the mouse, a submenu beside its item, the arrow keys, Enter and a click
  * to choose, Esc or a click outside to close. The game has no input while it
  * is open. The items are the caller's and must outlive the menu; chosen(id)
- * runs on the game's thread, after the menu has closed. No-op headless. */
+ * runs on the game's thread, after the menu has closed. No items close the one
+ * that is open. No-op headless. */
 typedef struct hle_menu_item {
     const char *label;                     /* NULL: a separator */
     const char *hint;                      /* right-aligned (its key: "F12"), or NULL */
@@ -391,12 +441,28 @@ typedef struct hle_menu_item {
 } hle_menu_item_t;
 void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id));
 int  hle_screen_menu_open(void);
+#ifdef __APPLE__
+/* The same items as a menu in the Mac's top bar (menubar.m), beside the
+ * program's own, whose Settings... (Cmd+comma) chooses the id `settings`.
+ * checks() sets the items' marks before they are seen; what was chosen waits
+ * for hle_menubar_picked (0: nothing), which the host asks at its poll. */
+void hle_menubar(const char *title, const hle_menu_item_t *items, int n, int settings, void (*checks)(void));
+int  hle_menubar_picked(void);
+void hle_menubar_press(const char *keys);  /* a test's: "F12", "Cmd+," as the keyboard sends it */
+void hle_menubar_click(const char *path);  /* a test's: "Picture/Scaling/CRT" */
+#endif
 int  hle_screen_desktop(int *w, int *h);  /* the display's size (logical on a Mac); 0 headless */
 /* The display modes DirectDraw offers (ddraw.c), smallest first, with a
  * display of dw x dh among them (0 x 0: none); returns how many. */
 #define HLE_DD_MAX_MODES 32
 int  hle_dd_modes(int dw, int dh, int (*out)[2]);
 const char *hle_font_file(const char *face, int bold, int italic);   /* a TrueType file for a Windows face (gdidc.c) */
+void hle_gdi_smooth_text(int on);                    /* 0: no font is smoothed, as with SPI_SETFONTSMOOTHING off; on at the start */
+/* The code page a program sees as the system's (CP_ACP): 1252 unless the host
+ * says 1250 (kernel32_crt.c). Characters both ways; -1 for one it has not. */
+extern int hle_code_page;
+uint16_t hle_char_to_wide(int code_page, uint8_t c);
+int      hle_wide_to_char(int code_page, uint16_t w);
 extern const win32hle_shim win32hle_advapi32[];       /* the registry; COMCTL32, VERSION, SHELL32 */
 /* The registry (advapi32.c), in memory: seeded by the host, optionally saved
  * to a file on every write. Roots are the HKEY_ values (HKLM 0x80000002). */
