@@ -297,6 +297,23 @@ static void next_scale(void) {
     fprintf(stderr, "[present] scaling: %s\n", present_scale_name(g_present.scale));
 }
 
+/* The menu, with Windows' pointer. A game that draws its own has hidden it
+ * (ShowCursor counts, per thread) and may hold it in a rectangle: both are
+ * undone for the menu and put back after. */
+static int track_menu(HMENU m, int sx, int sy) {
+    RECT held;
+    int shown = 1, had = GetClipCursor(&held);
+    while (ShowCursor(TRUE) < 0 && shown < 64) shown++;
+    ClipCursor(NULL);
+    SetCursor(LoadCursor(NULL, IDC_ARROW));
+    present_menu_open = 1;
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, s_wnd, NULL);
+    present_menu_open = 0;
+    while (shown--) ShowCursor(FALSE);
+    if (had && GetForegroundWindow() == s_wnd) ClipCursor(&held);
+    return cmd;
+}
+
 static void menu_at(int sx, int sy) {
     capture(0);
     release_mouse();
@@ -327,7 +344,7 @@ static void menu_at(int sx, int sy) {
         present_title.menu(m);
         if (GetMenuItemCount(m) == n + 1) DeleteMenu(m, n, MF_BYPOSITION);   /* it added nothing */
     }
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, s_wnd, NULL);
+    int cmd = track_menu(m, sx, sy);
     DestroyMenu(m);   /* and its submenus */
     if (cmd == ID_GAMEMENU) {        /* the game's key, pressed and let go */
         present_key(present_title.menu_key, 1);

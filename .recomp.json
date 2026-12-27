@@ -10,6 +10,7 @@
       "sha1": "c56da02dd60ce64ac2533e5057e6407796cb68f8"
     }
   ],
+  "status": "in-progress",
   "targets": [
     "Windows",
     "macOS"
@@ -22,5 +23,5 @@
       "link": "https://github.com/Norther85"
     }
   ],
-  "notes": "Recompiles to C with 0 lift errors. On macOS (Apple silicon) the movies, menus, sound, hiring, the first map, a turn-based fight, saving and loading work. On Windows 11 the menus, a new game, hiring, the first map, saving and loading work; its sound has not been checked by ear yet. Neither has been played further than the first map yet."
+  "notes": "Recompiles to C with 0 lift errors. On macOS (Apple silicon) the movies, menus, sound, hiring, the first map, a turn-based fight, saving and loading work. On Windows 11 the menus, a new game, hiring, the first map, saving and loading work, with AMD FSR scaling; its sound has not been checked by ear yet. Neither has been played further than the first map yet."
 }

@@ -151,6 +151,11 @@ void present_attach(void* hwnd);
  * (returns the procedure it would have had). */
 extern int g_present_owns_window;
 int present_takes_message(const void* msg);
+
+/* 1 while the settings menu is open. A host that wraps the game's WH_MOUSE and
+ * WH_KEYBOARD hooks leaves the game out then: they see the menu's input first,
+ * and a game that eats it (Jagged Alliance 2) leaves the menu dead. */
+extern volatile int present_menu_open;
 /* A client point of the window present_show took over into frame pixels
  * (held to the picture), for a game that reads the pointer with
  * GetCursorPos and ScreenToClient. 0 for any other window. */

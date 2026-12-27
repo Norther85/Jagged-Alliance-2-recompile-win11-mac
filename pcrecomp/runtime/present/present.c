@@ -32,6 +32,7 @@ const char* const present_scale_labels[PRESENT_SCALES] = {
     "Sharp (crisp pixels, smooth edges)", "Smooth", "CRT", "Nearest", "Integer (whole multiples)",
     "AMD FSR (smart upscaling)" };
 unsigned present_changed_at;
+volatile int present_menu_open;
 int present_captured;
 unsigned present_hint_until;
 int present_pad_on = 1;

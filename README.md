@@ -30,9 +30,9 @@ Both on a Mac, drawn smooth with FSR; Windows draws them the same way:
 | Game exe identified | `ja2.exe`, GOG build 4 (game id 1207658696), v1.12 "Build 04.12.02", linked 2002-12-13, MSVC with a static CRT, DirectDraw |
 | Recompiled to C | 15,823 functions, **0 lift errors**, 91.8% of the code range (40 files) |
 | **Mac** | **runs**: movies, menus, music and voices, hiring, the first map, a turn-based fight, saving and loading, all tried by a script on an M4. Not played further than the first map yet |
-| **Windows** | builds, installs and restores (`build.ps1`), and **runs**: menus, a new game, hiring, the first map, scrolling, the start of a turn-based fight, saving, loading and a clean quit, all tried by a script; the opening movie was seen to play. Sound was not listened to. Not played further than the first map yet |
+| **Windows** | builds, installs and restores (`build.ps1`), and **runs**: menus, a new game, hiring, the first map, scrolling, the start of a turn-based fight, saving, loading and a clean quit, all tried by a script; the opening movie was seen to play. Played by hand too: the F10 menu and scrolling the map in a window. Sound was not listened to. Not played further than the first map yet |
 | Picture | the game draws at 640x480 (16-bit), scaled to the window. A small menu over the game (Cmd+comma on a Mac, F10 on Windows) has the scaling, a vivid color and full screen. It is drawn smooth with AMD's FSR 1; more of the map is not shown |
-| Speed on Windows | held to 100 passes a second; 14 to 28% of one processor core with FSR, in a window and full screen at 3440x1440 (on a PC with an RTX 5070) |
+| Speed on Windows | held to 100 passes a second; 11 to 18% of one processor core with FSR (on a PC with an RTX 5070) |
 
 ## Which version of the game
 

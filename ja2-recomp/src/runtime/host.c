@@ -330,10 +330,15 @@ static int g_frame_w, g_frame_h;
 static HWND g_game_hwnd;
 static unsigned g_frames;
 
+/* By its class (0x00607864): Windows puts windows of its own into the process,
+ * and on the hidden desktop of --headless one of them ("UAC Input Indicator")
+ * came first, was taken for the game's and got the picture and the keys. */
 static BOOL CALLBACK find_game_window(HWND w, LPARAM out) {
     DWORD pid;
+    char cls[64] = "";
     GetWindowThreadProcessId(w, &pid);
-    if (pid == GetCurrentProcessId() && IsWindowVisible(w) && !GetParent(w)) { *(HWND*)out = w; return FALSE; }
+    GetClassNameA(w, cls, sizeof cls);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(w) && !strcmp(cls, "Jagged Alliance 2")) { *(HWND*)out = w; return FALSE; }
     return TRUE;
 }
 
@@ -553,6 +558,26 @@ static void shim_PeekMessageA(void) {
     g_esp += 4 + 5 * 4;
 }
 
+/* The window's X, or Alt+F4. A bug of the game's own, which full screen in 1999
+ * had no X: its window procedure shuts everything down on WM_DESTROY (0x00467BE1),
+ * and its exit routine (sub_00468000) then does it all once more, drawing on a
+ * DirectDraw surface that is gone. So a close only ends the main loop, as Quit in
+ * its menu does (its "running" byte, 0x00912704), and the exit routine shuts down
+ * once. */
+static void shim_DefWindowProcA(void) {
+    HWND h = (HWND)(uintptr_t)ARG(0);
+    UINT m = ARG(1);
+    if (m == WM_CLOSE && h == g_game_hwnd && *(uint8_t*)(uintptr_t)0x00912704u) {
+        *(uint8_t*)(uintptr_t)0x00912704u = 0;
+        g_eax = 0;
+    } else {
+        WPARAM w = ARG(2);
+        LPARAM l = (LPARAM)ARG(3);
+        g_eax = (uint32_t)DefWindowProcA(h, m, w, l);
+    }
+    g_esp += 4 + 4 * 4;
+}
+
 static void shim_GetCursorPos(void) {
     POINT* p = (POINT*)(uintptr_t)ARG(0);
     g_eax = GetCursorPos(p);
@@ -569,6 +594,15 @@ static void shim_GetCursorPos(void) {
             if (GetForegroundWindow() == g_game_hwnd) {
                 x = x < 0 ? 0 : x > 639 ? 639 : x;
                 y = y < 0 ? 0 : y > 479 ? 479 : y;
+                /* The scroll itself (0x0041CFAA) reads the place its WH_MOUSE hook
+                 * stored, and asks for the very last pixel; the hook hears
+                 * nothing once the pointer has left the window, which is
+                 * mostly before that pixel. So it is stored from here then. */
+                RECT rc;
+                if (GetClientRect(g_game_hwnd, &rc) && !PtInRect(&rc, *p)) {
+                    *(uint16_t*)(uintptr_t)0x00918E8Eu = (uint16_t)x;
+                    *(uint16_t*)(uintptr_t)0x00918E64u = (uint16_t)y;
+                }
             }
             p->x = x, p->y = y;
         }
@@ -587,6 +621,7 @@ static void shim_GetCursorPos(void) {
 /* Its WH_KEYBOARD hook eats every key (returns 1), so the presenter's
  * F9-F12 and Alt+Enter never reached the window: they skip the game's hook. */
 static LRESULT CALLBACK key_hook_present(int code, WPARAM w, LPARAM l) {
+    if (present_menu_open) return CallNextHookEx(NULL, code, w, l);   /* the settings menu's own keys */
     if (code >= 0 && g_game_hwnd) {
         MSG m = { g_game_hwnd, (l & 0x80000000u) ? WM_KEYUP : WM_KEYDOWN, w, l };
         if (l & (1 << 29)) m.message += WM_SYSKEYDOWN - WM_KEYDOWN;
@@ -595,6 +630,7 @@ static LRESULT CALLBACK key_hook_present(int code, WPARAM w, LPARAM l) {
     return g_game_key_hook(code, w, l);
 }
 static LRESULT CALLBACK mouse_hook_frame(int code, WPARAM w, LPARAM l) {
+    if (present_menu_open) return CallNextHookEx(NULL, code, w, l);
     if (code >= 0 && l && g_game_hwnd) {
         MOUSEHOOKSTRUCT m = *(MOUSEHOOKSTRUCT*)l;
         POINT p = m.pt;
@@ -701,6 +737,7 @@ static native32_shim_t g_shims[] = {
     /* the window, while the presenter shows the game (see "the picture") */
     { "PeekMessageA", shim_PeekMessageA },
     { "GetCursorPos", shim_GetCursorPos },
+    { "DefWindowProcA", shim_DefWindowProcA },
     { "ClipCursor", shim_ClipCursor },
     { "GetClipCursor", shim_GetClipCursor },
     { "SetWindowsHookExA", shim_SetWindowsHookExA },
@@ -964,7 +1001,8 @@ static DWORD WINAPI key_thread(LPVOID unused) {
 /* ---- --control FILE: a test drives the running game by adding lines to it ---
  * "move X Y", "click X Y", "rclick X Y" in the game's 640x480 pixels, "key VK",
  * "wait MS", "shot FILE.bmp", "profile N" (N seconds, from now),
- * "trace 1" (--native-trace, from now; "trace 0" ends it), "quit". */
+ * "post VK" (a key to the window, for the presenter's own keys and its menu),
+ * "trace 1" (--native-trace, from now; "trace 0" ends it), "close" (the window's X), "quit". */
 static char g_control[MAX_PATH];
 static void ti_put(int kind, int a, int b) {
     while (g_ti_put - g_ti_got >= 64) Sleep(5);
@@ -1000,7 +1038,15 @@ static DWORD WINAPI control_thread(LPVOID unused) {
             } else if (!strncmp(line, "wait ", 5)) Sleep(strtoul(line + 5, NULL, 0));
             else if (!strncmp(line, "shot ", 5)) shot(line + 5);
             else if (!strncmp(line, "profile ", 8)) g_prof_s = 0, g_prof_n = strtoul(line + 8, NULL, 0), prof_thread(NULL);
-            else if (sscanf(line, "trace %d", &x) == 1) native32_trace_native = x;
+            else if (!strncmp(line, "post ", 5)) {
+                CURSORINFO ci = { sizeof ci };
+                x = (int)strtol(line + 5, NULL, 0);
+                PostMessageA(g_game_hwnd, WM_KEYDOWN, x, 1), PostMessageA(g_game_hwnd, WM_KEYUP, x, 0xC0000001);
+                Sleep(300);
+                GetCursorInfo(&ci);
+                printf("[post] vk %02X: menu %s, Windows' pointer %s\n", x, present_menu_open ? "open" : "closed", ci.flags & CURSOR_SHOWING ? "shown" : "hidden");
+            } else if (sscanf(line, "trace %d", &x) == 1) native32_trace_native = x;
+            else if (!strcmp(line, "close")) PostMessageA(g_game_hwnd, WM_CLOSE, 0, 0);
             else if (!strcmp(line, "quit")) ExitProcess(0);
         }
         fclose(f);

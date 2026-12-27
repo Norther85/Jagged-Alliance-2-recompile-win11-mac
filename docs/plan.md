@@ -210,17 +210,39 @@ on 2026-12-19) and not since. Quitting from the menu with no map loaded never cr
 
 5,500 passes a second and 96% of a core. The host now holds it to 100 pictures a second
 (`native32_dd_fps`, `--fps N`), as on the Mac; the game's own clock is a 10 ms timer.
-Of one core, with FSR on the graphics card: main menu 21% in a window and 19% full screen
-at 3440x1440, the map 14% and 28%. Before the window fix below, drawn by GDI: menu 12%,
-map 14 to 17%, scrolling 13 to 14%. The generated C at /O2 (`-DPCRECOMP_GEN_OPT=ON`) is no better (GDI too): 13% and 14%. It took
+Of one core, with FSR on the graphics card: 11% while the user played, 18% on the map full
+screen at 3440x1440 by a script. The generated C at /O2 (`-DPCRECOMP_GEN_OPT=ON`) is no better (13 and 14%, against 12 to 17%, all drawn by GDI). It took
 several minutes to build, and one file (`recomp_0022.c`) most of that, so Windows stays
 at /Od.
 
-### No scaling reached the screen: the second window (pcrecomp fix)
+### No pointer in the F10 menu
 
-The game throws its first window away and makes another. `present_d3d.c` had its swap
-chain on the first, refused the second, and the presenter went over to GDI for good, with
-no scaling at all. It now makes a new swap chain for the new window.
+The game hides Windows' pointer (`ShowCursor(FALSE)`, 0x00467F39) and its two hooks return
+1 for every key and click, the menu's too. `present_win.c` now shows the pointer and frees
+the clip while its menu is open, and sets `present_menu_open`; the host's hooks leave the
+game out meanwhile. Checked with real keys (the pointer is there only while the menu is),
+and by the user by hand.
+
+### The map did not scroll in a window
+
+The scroll (0x0041CFAA) wants the very last pixel (0 or 639, 0 or 479) of the place its
+WH_MOUSE hook stored (0x00918E8E, 0x00918E64), and the hook hears nothing once the pointer
+is out of the window. `shim_GetCursorPos` now stores the edge from there, while the game
+has the focus. Checked with the real pointer, right and left, and by the user by hand.
+
+### Closing the window crashed: the game's own bug
+
+X or Alt+F4: fault in DirectDraw, from `sub_0045BEE0`. The window procedure shuts everything
+down on WM_DESTROY (0x00467BE1), then the exit routine (`sub_00468000`) does it all again.
+Full screen in 1999 had no X. `shim_DefWindowProcA` turns WM_CLOSE into the end of the main
+loop (0x00912704), as Quit does. Clean from the map and from the main menu (1 of 1 each).
+
+### The hidden tests had the wrong window
+
+On the desktop of `--headless` Windows adds windows of its own to the process, and the host
+took the first visible one ("UAC Input Indicator") for the game's. The picture then went to
+one window after another and ended in GDI. It goes by the class now. A visible run never
+had this. `present_d3d.c` makes a new swap chain when the window does change.
 
 ### The hidden test mode
 
