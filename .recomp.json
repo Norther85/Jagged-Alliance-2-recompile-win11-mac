@@ -23,5 +23,5 @@
       "link": "https://github.com/Norther85"
     }
   ],
-  "notes": "Recompiles to C with 0 lift errors. On macOS (Apple silicon) the movies, menus, sound, hiring, the first map, a turn-based fight, saving and loading work. On Windows 11 the menus, a new game, hiring, the first map, saving and loading work, with AMD FSR scaling; its sound has not been checked by ear yet. Neither has been played further than the first map yet."
+  "notes": "Jagged Alliance 2 as a native program for Windows 11 and macOS (Apple silicon), made on your own computer from your own GOG copy; no game files are included. All 15,823 functions found recompile to C with 0 lift errors. Works on both: menus, a new game, hiring, the first map, saving and loading, and the 640x480 picture scaled with AMD FSR 1, in a window or full screen, with a settings menu. On macOS the movies, the sound and a turn-based fight are checked too. Next: checking the sound and a whole fight on Windows, and playing past the first map on both."
 }
