@@ -32,7 +32,9 @@
 extern "C" {
 #endif
 
-enum { PRESENT_SHARP, PRESENT_SMOOTH, PRESENT_CRT, PRESENT_NEAREST, PRESENT_INTEGER, PRESENT_SCALES };
+enum { PRESENT_SHARP, PRESENT_SMOOTH, PRESENT_CRT, PRESENT_NEAREST, PRESENT_INTEGER,
+       PRESENT_FSR,   /* AMD FSR 1: Direct3D only; sharp elsewhere, and when the window is smaller than the picture */
+       PRESENT_SCALES };
 
 /* The presenter's settings, kept in the title's ini under its section
  * (scale, vivid, fullscreen, vsync; window, the window's last place). The

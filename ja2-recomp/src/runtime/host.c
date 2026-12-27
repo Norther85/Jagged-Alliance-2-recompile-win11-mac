@@ -54,6 +54,11 @@
 #include <ctype.h>
 #include <dbghelp.h>
 #include <mmsystem.h>
+#define COBJMACROS
+#include <objbase.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <share.h>
 #pragma comment(lib, "winmm.lib")
 
 #include "native32.h"
@@ -178,6 +183,25 @@ static void shim_MessageBoxA(void) {
     g_esp += 4 + 4 * 4;
 }
 
+/* A bug of the game's own. Quitting, an exit routine of its Miles code
+ * (sub_005F9970) shuts the sound system down, which frees every channel; only
+ * then does its sound manager (sub_0046E030) stop and release the channels still
+ * open, and the click of the Quit button is always one. In 1999 the freed memory
+ * could still be read as a rule; here releasing it faulted, on the way out. The
+ * early shutdown is left out: the sound manager does one itself, after the
+ * channels (0x0046D9E9). */
+int mach_release(void);
+void mach_reacquire(int n);
+static void shim_AIL_shutdown(void) {
+    if (g_cur_func != 0x005F9970u) {
+        void (WINAPI *real)(void) = (void (WINAPI*)(void))GetProcAddress(GetModuleHandleA("mss32.dll"), "_AIL_shutdown@0");
+        int n = mach_release();          /* it waits for its timer thread, which may be in the game's code */
+        if (real) real();
+        mach_reacquire(n);
+    }
+    g_esp += 4;
+}
+
 /* The game's own exit: logged with where it came from, then the real call. */
 static void shim_ExitProcess(void) {
     fprintf(stderr, "[exit] ExitProcess(%u) in sub_%08X, last native call %s\n", ARG(0), g_cur_func, g_cur_import);
@@ -296,6 +320,9 @@ static int registry_setup(void) {
 present_hooks present_title = {
     .name = "Jagged Alliance 2", .ini = "ja2_recomp.ini", .section = "display",
     .shape_w = 4, .shape_h = 3,
+    /* 640x480 art, painted and rendered, not pixel by pixel: AMD's FSR draws its
+     * edges smooth, as on the Mac (mac/port.c). F10 or F12 for the others. */
+    .scale = PRESENT_FSR,
 };
 
 static uint32_t* g_frame;            /* the last picture, 0x00RRGGBB */
@@ -323,6 +350,12 @@ static uint32_t expand(uint32_t v, uint32_t m) {
  * for one in a window beside others. So ahead of the game's procedure a
  * deactivation is not passed on, and the game is told once that it is active. */
 static WNDPROC g_active_proc;
+static int g_headless;                /* --headless */
+/* --fps N, 0 for no limit. The game's loop has none of its own: in 1999 the
+ * display held it back, here it went round 5,500 times a second and took a whole
+ * core in the menu. Its own clock is a 10 ms timer, so 100 a second loses nothing;
+ * the Mac is paced the same. */
+static int g_fps = 100;
 static LRESULT CALLBACK active_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_ACTIVATEAPP && !wp) return 0;
     /* The window's size and place are the presenter's (F11, a drag): the
@@ -334,6 +367,7 @@ static LRESULT CALLBACK active_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 static void keep_active(HWND w) {
     g_active_proc = (WNDPROC)SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)active_proc);
     PostMessageA(w, WM_ACTIVATEAPP, TRUE, 0);   /* through the game's loop, on its thread */
+    if (g_headless) SetActiveWindow(w), SetFocus(w);   /* nobody else will, on the hidden desktop */
 }
 
 /* The presenter's thread. Showing a frame (Direct3D's Present) waits for the
@@ -481,11 +515,37 @@ static int ours(HWND w) {
 static int frame_w(void) { return g_frame_w ? g_frame_w : 640; }
 static int frame_h(void) { return g_frame_h ? g_frame_h : 480; }
 
+/* A test's input (--control), given to the game's own two hooks on its own
+ * thread, between two passes of its loop: that is the only place it reads a
+ * button or a key from. Nothing of it goes through Windows, so the real mouse
+ * and keyboard are left alone and do not disturb the test. */
+typedef struct { int kind; int a, b; } test_input_t;      /* 'm' move, 'd'/'u' left, 'D'/'U' right, 'k'/'K' key */
+static test_input_t g_ti[64];
+static volatile LONG g_ti_put, g_ti_got, g_test_pointer;
+static int g_test_x, g_test_y;
+static HOOKPROC g_game_mouse_hook, g_game_key_hook;
+static void test_input(void) {
+    if (g_ti_got == g_ti_put) return;
+    test_input_t e = g_ti[g_ti_got % 64];
+    if (e.kind == 'k' || e.kind == 'K') {
+        LPARAM l = 1 | (LPARAM)(MapVirtualKeyA(e.a, 0) << 16) | (e.kind == 'K' ? (LPARAM)0xC0000000 : 0);
+        if (g_game_key_hook) g_game_key_hook(HC_ACTION, (WPARAM)e.a, l);
+    } else {
+        g_test_x = e.a, g_test_y = e.b, g_test_pointer = 1;
+        MOUSEHOOKSTRUCT m = { { e.a, e.b }, g_game_hwnd, HTCLIENT, 0 };
+        WPARAM w = e.kind == 'd' ? WM_LBUTTONDOWN : e.kind == 'u' ? WM_LBUTTONUP : e.kind == 'D' ? WM_RBUTTONDOWN :
+                   e.kind == 'U' ? WM_RBUTTONUP : WM_MOUSEMOVE;
+        if (g_game_mouse_hook) g_game_mouse_hook(HC_ACTION, w, (LPARAM)&m);
+    }
+    InterlockedIncrement(&g_ti_got);
+}
+
 /* A frame drawn since the last present goes out once per pass of the game's loop. */
 static volatile LONG g_peeks;
 static void shim_PeekMessageA(void) {
     InterlockedIncrement(&g_peeks);
     if (!g_classic) native32_dd_flush();
+    test_input();
     void* msg = (void*)(uintptr_t)ARG(0);
     void* w = (void*)(uintptr_t)ARG(1);
     unsigned lo = ARG(2), hi = ARG(3), rm = ARG(4);
@@ -496,7 +556,9 @@ static void shim_PeekMessageA(void) {
 static void shim_GetCursorPos(void) {
     POINT* p = (POINT*)(uintptr_t)ARG(0);
     g_eax = GetCursorPos(p);
-    if (g_eax && ours(NULL)) {
+    if (g_test_pointer) {
+        p->x = g_test_x, p->y = g_test_y, g_eax = 1;
+    } else if (g_eax && ours(NULL)) {
         int x, y;
         ScreenToClient(g_game_hwnd, p);
         x = p->x, y = p->y;
@@ -521,7 +583,6 @@ static void shim_GetCursorPos(void) {
  * the cursor, but the release, at the desktop point, missed it: buttons that
  * act on release (the laptop's, its "new mail" box) never fired, while the
  * main menu's, which act on the press, did. The hook gets frame pixels too. */
-static HOOKPROC g_game_mouse_hook, g_game_key_hook;
 
 /* Its WH_KEYBOARD hook eats every key (returns 1), so the presenter's
  * F9-F12 and Alt+Enter never reached the window: they skip the game's hook. */
@@ -622,6 +683,7 @@ static void shim_GetClipCursor(void) {
 
 static native32_shim_t g_shims[] = {
     { "ExitProcess", shim_ExitProcess },
+    { "_AIL_shutdown@0", shim_AIL_shutdown },
     { "GetModuleHandleA", shim_GetModuleHandleA },
     { "GetModuleFileNameA", shim_GetModuleFileNameA },
     { "MessageBoxA", shim_MessageBoxA },
@@ -799,8 +861,13 @@ static char g_shot_file[8][MAX_PATH];
 static int g_shots;
 
 static void shot(const char* file) {
+    if (g_pev) EnterCriticalSection(&g_pcs);      /* the game's thread may be drawing the next one */
     int w = g_frame_w, h = g_frame_h;
-    if (!g_frame || !w || !h) { printf("[shot] no frame yet\n"); return; }
+    if (!g_frame || !w || !h) {
+        if (g_pev) LeaveCriticalSection(&g_pcs);
+        printf("[shot] no frame yet\n");
+        return;
+    }
     DWORD stride = (w * 3 + 3) & ~3u, size = stride * h;
     uint8_t* out = (uint8_t*)calloc(1, size);
     for (int y = 0; y < h; y++)
@@ -809,6 +876,7 @@ static void shot(const char* file) {
             uint8_t* o = out + (size_t)(h - 1 - y) * stride + x * 3;
             o[0] = (uint8_t)p, o[1] = (uint8_t)(p >> 8), o[2] = (uint8_t)(p >> 16);
         }
+    LeaveCriticalSection(&g_pcs);
     BITMAPINFOHEADER bh = { sizeof bh, w, h, 1, 24, BI_RGB };
     BITMAPFILEHEADER fh = { 0x4D42, sizeof fh + sizeof bh + size, 0, 0, sizeof fh + sizeof bh };
     FILE* f = fopen(file, "wb");
@@ -893,8 +961,119 @@ static DWORD WINAPI key_thread(LPVOID unused) {
     return 0;
 }
 
-/* ---- --profile S N: where the game thread is, sampled each ms for N s ----- */
+/* ---- --control FILE: a test drives the running game by adding lines to it ---
+ * "move X Y", "click X Y", "rclick X Y" in the game's 640x480 pixels, "key VK",
+ * "wait MS", "shot FILE.bmp", "profile N" (N seconds, from now),
+ * "trace 1" (--native-trace, from now; "trace 0" ends it), "quit". */
+static char g_control[MAX_PATH];
+static void ti_put(int kind, int a, int b) {
+    while (g_ti_put - g_ti_got >= 64) Sleep(5);
+    test_input_t e = { kind, a, b };
+    g_ti[g_ti_put % 64] = e;
+    InterlockedIncrement(&g_ti_put);
+    for (int i = 0; i < 400 && g_ti_got != g_ti_put; i++) Sleep(5);   /* taken, or the game is busy loading */
+}
+static DWORD WINAPI prof_thread(LPVOID unused);
 static DWORD g_prof_s, g_prof_n;
+static DWORD WINAPI control_thread(LPVOID unused) {
+    (void)unused;
+    static char line[1024];
+    long pos = 0;
+    for (;; Sleep(50)) {
+        FILE* f = _fsopen(g_control, "rb", _SH_DENYNO);
+        if (!f) continue;
+        fseek(f, pos, SEEK_SET);
+        while (fgets(line, sizeof line, f) && strchr(line, '\n')) {
+            int x, y;
+            pos = ftell(f);
+            line[strcspn(line, "\r\n")] = 0;
+            printf("[control] %s\n", line);
+            if (sscanf(line, "move %d %d", &x, &y) == 2) ti_put('m', x, y);
+            else if (sscanf(line, "click %d %d", &x, &y) == 2 || sscanf(line, "rclick %d %d", &x, &y) == 2) {
+                int right = line[0] == 'r';
+                ti_put('m', x, y), Sleep(150);         /* the button under the pointer is found once a frame */
+                ti_put(right ? 'D' : 'd', x, y), Sleep(100);
+                ti_put(right ? 'U' : 'u', x, y);
+            } else if (!strncmp(line, "key ", 4)) {
+                x = (int)strtol(line + 4, NULL, 0);
+                ti_put('k', x, 0), Sleep(80), ti_put('K', x, 0);
+            } else if (!strncmp(line, "wait ", 5)) Sleep(strtoul(line + 5, NULL, 0));
+            else if (!strncmp(line, "shot ", 5)) shot(line + 5);
+            else if (!strncmp(line, "profile ", 8)) g_prof_s = 0, g_prof_n = strtoul(line + 8, NULL, 0), prof_thread(NULL);
+            else if (sscanf(line, "trace %d", &x) == 1) native32_trace_native = x;
+            else if (!strcmp(line, "quit")) ExitProcess(0);
+        }
+        fclose(f);
+    }
+}
+
+/* This program's sound off (--headless) or on, in Windows' mixer. Windows
+ * remembers it from the last run, so every run says it. */
+static void session_mute(int on) {
+    static const GUID enum_c = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
+    static const GUID enum_i = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+    static const GUID mgr_i = { 0xBFA971F1, 0x4D5E, 0x40BB, { 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4 } };
+    IMMDeviceEnumerator* en = NULL;
+    IMMDevice* dev = NULL;
+    IAudioSessionManager* mgr = NULL;
+    ISimpleAudioVolume* v = NULL;
+    HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(CoCreateInstance(&enum_c, NULL, CLSCTX_ALL, &enum_i, (void**)&en)) &&
+        SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) &&
+        SUCCEEDED(IMMDevice_Activate(dev, &mgr_i, CLSCTX_ALL, NULL, (void**)&mgr)) &&
+        SUCCEEDED(IAudioSessionManager_GetSimpleAudioVolume(mgr, NULL, 0, &v)))
+        ISimpleAudioVolume_SetMute(v, on, NULL);
+    if (v) ISimpleAudioVolume_Release(v);
+    if (mgr) IAudioSessionManager_Release(mgr);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
+/* --headless: the game's window goes to a desktop nobody sees, and its sound is
+ * off. The program starts itself again there and waits; the job ends the game
+ * when this process is ended. Returns -1 in the program itself. */
+#define STARTED_ENV "JA2_STARTED"
+static int starter(void) {
+    char v[8], me[MAX_PATH], desk[64];
+    if (!g_headless || GetEnvironmentVariableA(STARTED_ENV, v, sizeof v)) return -1;
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    _snprintf(desk, sizeof desk, "ja2_%lu", GetCurrentProcessId());
+    if (!CreateDesktopA(desk, NULL, NULL, 0, GENERIC_ALL, NULL)) {
+        fprintf(stderr, "no hidden desktop (%lu)\n", GetLastError());
+        return 1;
+    }
+    si.lpDesktop = desk;
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim = { 0 };
+    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof lim);
+    GetModuleFileNameA(NULL, me, MAX_PATH);
+    SetEnvironmentVariableA(STARTED_ENV, "1");
+    if (!CreateProcessA(me, GetCommandLineA(), NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "cannot start the game (%lu)\n", GetLastError());
+        return 1;
+    }
+    AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    return (int)code;
+}
+
+/* ---- --profile S N: where the game thread is, sampled each ms for N s ----- */
+/* what the whole program has used of the processor, in ms */
+static double cpu_ms(void) {
+    FILETIME c, e, k, u;
+    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    return (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 1e4;
+}
 typedef struct { uint32_t key; const char* imp; unsigned n; } prof_t;
 static int prof_cmp(const void* a, const void* b) { return (int)((const prof_t*)b)->n - (int)((const prof_t*)a)->n; }
 static DWORD WINAPI prof_thread(LPVOID unused) {
@@ -902,12 +1081,14 @@ static DWORD WINAPI prof_thread(LPVOID unused) {
     enum { N = 4096 };
     static prof_t fn[N], im[256];
     int nf = 0, ni = 0;
+    memset(fn, 0, sizeof fn), memset(im, 0, sizeof im);
     unsigned total = 0, frames0;
     LONG peeks0;
     timeBeginPeriod(1);
     Sleep(g_prof_s * 1000);
     frames0 = g_frames;
     peeks0 = g_peeks;
+    double cpu0 = cpu_ms();
     DWORD end = GetTickCount() + g_prof_n * 1000;
     while (GetTickCount() < end) {
         uint32_t f = g_cur_func;
@@ -926,6 +1107,7 @@ static DWORD WINAPI prof_thread(LPVOID unused) {
     qsort(im, ni, sizeof *im, prof_cmp);
     fprintf(stderr, "\n[profile] %lu s from %lu s: %u samples, %u frames presented (%.1f/s)\n", g_prof_n, g_prof_s,
             total, g_frames - frames0, (g_frames - frames0) / (double)g_prof_n);
+    fprintf(stderr, "  processor: %.1f%% of one core\n", (cpu_ms() - cpu0) / (g_prof_n * 10.0));
     fprintf(stderr, "  PeekMessageA: %.1f/s\n", (g_peeks - peeks0) / (double)g_prof_n);
     for (int k = 0; k < nf && k < 20; k++)
         fprintf(stderr, "  %5.1f%%  sub_%08X\n", 100.0 * fn[k].n / total, fn[k].key);
@@ -989,6 +1171,7 @@ static void cmdline_add(const char* a) {
 static void usage(void) {
     printf("usage: ja2 [--run] [--game DIR] [--rebased DIR] [--watchdog S] [--shot S FILE.bmp]\n"
            "           [--key S VK] [--click S X Y] [--profile S N] [--classic] [--fps N]\n"
+           "           [--control FILE] [--headless]\n"
            "           [--native] [--lift-range LO HI]...   (bisecting a lift bug)\n"
            "           [--native-trace] [--callbacks] [-- GAME ARGS...]\n"
            "Installed (ja2.recomp.img beside it) it runs the game at once; the game's own\n"
@@ -1048,7 +1231,9 @@ int main(int argc, char** argv) {
             g_prof_s = strtoul(argv[++i], NULL, 0);
             g_prof_n = strtoul(argv[++i], NULL, 0);
         }
-        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) native32_dd_fps(atoi(argv[++i]));
+        else if (!strcmp(argv[i], "--control") && i + 1 < argc) GetFullPathNameA(argv[++i], MAX_PATH, g_control, NULL);
+        else if (!strcmp(argv[i], "--headless")) g_headless = 1;
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) g_fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--native")) g_native = 1;
         else if (!strcmp(argv[i], "--lift-range") && i + 2 < argc && g_lift_n < 16) {
             g_native = 1;
@@ -1062,6 +1247,11 @@ int main(int argc, char** argv) {
             if (nextra < 16) strcpy_s(extra[nextra++], MAX_PATH, argv[i]);   /* the game's own option */
         }
         else { usage(); return 1; }
+    }
+    if (g_run) {
+        int code = starter();
+        if (code >= 0) return code;
+        session_mute(g_headless);
     }
     if (g_installed) {
         strcpy_s(g_game_dir, sizeof g_game_dir, g_host_dir);
@@ -1109,6 +1299,7 @@ static DWORD WINAPI game_thread(LPVOID unused) {
     native32_init();
     if (!g_classic) {
         native32_on_present_take(take_present);
+        native32_dd_fps(g_fps);
         native32_dd_windowed();   /* full-screen DirectDraw kept in the window */
     }
     native32_set_command_line(g_guest_cmdline);
@@ -1173,6 +1364,7 @@ static DWORD WINAPI game_thread(LPVOID unused) {
     if (!SetCurrentDirectoryA(g_game_dir)) { fatal("cannot enter the game folder %s", g_game_dir); return 1; }
     if (g_watchdog_s) CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     if (g_shots) CloseHandle(CreateThread(NULL, 0, shot_thread, NULL, 0, NULL));
+    if (g_control[0]) CloseHandle(CreateThread(NULL, 0, control_thread, NULL, 0, NULL));
     if (g_keys) CloseHandle(CreateThread(NULL, 0, key_thread, NULL, 0, NULL));
     if (g_prof_n) CloseHandle(CreateThread(NULL, 0, prof_thread, NULL, 0, NULL));
     printf("  entering 0x%08X\n\n", entry);

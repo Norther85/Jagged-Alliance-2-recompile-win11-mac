@@ -11,7 +11,7 @@ and a title now keeps only its frame source and its own options.
 | `present.h` | the interface; the title defines `present_title` |
 | `present.c` | portable: the settings and the ini, the command line, where the picture goes, the title bar, BMPs |
 | `present_win.c` | Windows: the window (its own, or the game's), the menu, fullscreen, the mouse, GDI |
-| `present_d3d.c` | Windows: Direct3D 11, the five scalings, offscreen drawing for `present_test` |
+| `present_d3d.c` | Windows: Direct3D 11, the six scalings, offscreen drawing for `present_test` |
 | `present_sdl.c` | Linux, macOS, the browser: the same with SDL2 |
 | `pad.c` | Windows: the XInput pad, and `controller.ini`'s pad-as-keys mapper |
 | `present_selftest.c` | the checks, with no window and no game |
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
 
 | Key | |
 |---|---|
-| F12 | scaling: sharp-bilinear, smooth, CRT, nearest, integer |
+| F12 | scaling: sharp-bilinear, smooth, CRT, nearest, integer, AMD FSR (Windows; drawn as sharp by SDL) |
 | F9 | color: natural or vivid |
 | F11, Alt+Enter | borderless fullscreen on the window's monitor, and back |
 | F10, a right-click on the bars | the settings menu: scaling, color, fullscreen, mute, the pad; then the title's items |

@@ -27,9 +27,10 @@
 #include "present_int.h"
 
 present_settings g_present = { PRESENT_SHARP, 0, 0, 1, 0, 0 };
-static const char* const k_names[PRESENT_SCALES] = { "sharp", "smooth", "crt", "nearest", "integer" };
+static const char* const k_names[PRESENT_SCALES] = { "sharp", "smooth", "crt", "nearest", "integer", "fsr" };
 const char* const present_scale_labels[PRESENT_SCALES] = {
-    "Sharp (crisp pixels, smooth edges)", "Smooth", "CRT", "Nearest", "Integer (whole multiples)" };
+    "Sharp (crisp pixels, smooth edges)", "Smooth", "CRT", "Nearest", "Integer (whole multiples)",
+    "AMD FSR (smart upscaling)" };
 unsigned present_changed_at;
 int present_captured;
 unsigned present_hint_until;
@@ -223,7 +224,7 @@ int present_arg(int argc, char** argv, int* i) {
     int more = *i + 1 < argc;
     if (!strcmp(a, "--scale") && more) {
         int s = present_scale_from_name(argv[*i + 1]);
-        if (s < 0) { fprintf(stderr, "[present] --scale is sharp, smooth, crt, nearest or integer\n"); exit(2); }
+        if (s < 0) { fprintf(stderr, "[present] --scale is sharp, smooth, crt, nearest, integer or fsr\n"); exit(2); }
         g_present.scale = s;
         ++*i;
     } else if (!strcmp(a, "--look") && more) g_present.look = !_stricmp(argv[++*i], "vivid");

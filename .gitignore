@@ -31,6 +31,7 @@ ja2-recomp/build-*/
 __pycache__/
 *.pyc
 Thumbs.db
+.DS_Store
 *.stamp
 ja2_recomp.ini
 ja2.reg

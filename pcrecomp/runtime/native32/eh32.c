@@ -281,6 +281,39 @@ static int dispatch(uint32_t obj, uint32_t info) {
     return 0;
 }
 
+#ifndef EH32_STANDALONE
+/* For native_bridge's filter: does a frame from `chain` down to `stop` (the
+ * callback's edge) catch this throw? `size`: the largest form of the object. */
+static int eh32_guest_catches(uint32_t chain, uint32_t stop, uint32_t info, uint32_t* size) {
+    uint32_t arr = MEM32(info + 12);
+    for (uint32_t i = 0; i < MEM32(arr); i++) {
+        uint32_t n = MEM32(MEM32(arr + 4 + 4 * i) + 20);
+        if (n > *size) *size = n;
+    }
+    for (uint32_t rec = chain; rec && rec != 0xFFFFFFFFu && rec != stop; rec = MEM32(rec)) {
+        uint32_t fi = funcinfo(MEM32(rec + 4));
+        int state = (int)MEM32(rec + 8);
+        for (uint32_t t = 0; fi && t < MEM32(fi + 12); t++) {
+            uint32_t tb = MEM32(fi + 16) + 20 * t;
+            if (state < (int)MEM32(tb) || state > (int)MEM32(tb + 4)) continue;
+            for (uint32_t c = 0; c < MEM32(tb + 12); c++) {
+                uint32_t type = MEM32(MEM32(tb + 16) + 16 * c + 4);
+                if (!type || catchable(info, type)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+static void eh32_native_throw(uint32_t obj, uint32_t info) {
+    if (eh_trace < 0) eh_trace = getenv("NATIVE32_TRACE_EH") != NULL;
+    dispatch(obj, info);                 /* resumes in the catching body */
+    fprintf(stderr, "[eh32] native throw of %s: the guest frame that catches it did not take it\n", throw_type(info));
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+static void eh32_set_frames(struct recomp_ehframe* f) { t_frames = f; }
+#endif
+
 typedef void (__stdcall *cxx_throw_t)(void*, void*);
 
 /* _CxxThrowException(object, ThrowInfo), stdcall, in the lifted model. */

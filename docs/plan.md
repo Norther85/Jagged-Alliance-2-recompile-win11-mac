@@ -2,7 +2,7 @@
 
 The goal: Jagged Alliance 2 (GOG build 4) as native code, built and installed
 in one step on Windows 11, the way the Desperados and Commandos projects did
-it; then the Mac port, which now runs and is ahead (below). This file is the
+it; then the Mac port. Both now run to the first map (below). This file is the
 state of that and what was learned.
 
 ## The game, identified (done)
@@ -111,9 +111,7 @@ splash screen, then "START NEW GAME / CONTINUE SAVED GAME / PREFERENCES /
 CREDITS / QUIT" with the cursor, at 640x480x16 through the presenter
 (`--run --game game --watchdog 60 --shot`). 0 unresolved calls, 0 lift
 errors, some 3,800 frames in 60 s. The CD check, the ini, the registry and
-the DirectDraw chain all work (below). Not yet checked by hand: sound
-(Miles), the Smacker intro movie, clicking through the menus, a campaign,
-save and load.
+the DirectDraw chain all work (below). What was tried since is below.
 
 ### The flip chain (pcrecomp fix)
 
@@ -183,51 +181,61 @@ The host logs the redirected file calls, the ini reads and the volume calls
 blits, unlocks, flips and GetAttachedSurface calls. They found the two
 bugs above and stay for the next round; quiet them down before a release.
 
-## The open bug: the callback trampoline's purge (investigating)
+## Fixed on Windows (2026-12-27)
 
-Starting a new game (real input — SendInput; the game reads the mouse and
-keyboard through its own WH_MOUSE/WH_KEYBOARD hooks, so posted messages
-never reach it) loads the game data and then crashes intermittently in
-pcrecomp's `cb_tramp+0x54` (`runtime/native32/native32.c`): the Windows ->
-guest callback's return-address shuffle does `pop [esp + ecx]` with a
-garbage `ecx` (0x06D50198 instead of the window procedure's 0x10) and
-writes off into nowhere. Both repro runs show it; plain menu runs do not.
+Tried by a script on a copy of the game (`--headless --control`), with pictures
+looked at on the way: a new game to the laptop (5 of 5 without a fault), hiring Bull, the landing in Omerta, walking,
+scrolling, the first fight up to aiming, saving during it, loading, back to the menu, and
+quitting (6 of 6). The splash movie was seen moving in a visible window. Not checked: the
+sound by ear, a whole fight, anything past the first map.
 
-Instrumented `cb_run` (this copy of pcrecomp) pinned the anomaly down:
+### A new game crashed at times: the callback's purge
 
-    [cb] sub_00467B60 depth 1 purge 135791000 (before 075BFDEC esp 0F73FF88)
+`cb_tramp+0x54` popped a return address with a garbage purge: the window procedure
+`sub_00467B60` came back with another thread's `g_esp`. `native32_peek_message` gave the
+machine's lock up but left the thread's depth at 1, so a window procedure called from
+inside `PeekMessageA` ran on the registers the sound's thread had left. It now goes
+through `mach_release` and `mach_reacquire` (`native32.c`).
 
-The guest window procedure `sub_00467B60` is entered on the guest stack
-(`before` 0x075BFDEC) and returns with `g_esp` **130 MB away**
-(0x0F73FF88 — another thread's region), so `purge = g_esp - before - 4`
-comes out garbage. The same procedure also re-enters itself nested (depth
-2-3, each of those fine, purge 16) through the message dispatch.
-Suspected mechanism: `cb_run`'s guest-stack rebasing
-(`g_esp = (at - 64) & ~15`) together with the machine lock given up
-around `native32_peek_message` (the game pumps messages inside its window
-procedure), which lets another thread's callback move the global `g_esp`
-under it.
+### Quitting after a map had been loaded crashed: the game's own bug
 
-To fix (in order):
+Fault in `mss32.dll` 0x21116429, from `AIL_release_sample_handle` in `sub_0046E030`. The
+order at exit, traced: the Quit button's click starts a sample; `sub_005F9970` calls
+`AIL_shutdown`, which frees every channel; then the sound manager stops and releases that
+sample. The host leaves the early shutdown out (`shim_AIL_shutdown`); the sound manager
+does one itself, in order, at 0x0046D9E9. It crashed each time before (2 of 2, and once
+on 2026-12-19) and not since. Quitting from the menu with no map loaded never crashed.
 
-1. **Make the purge safe**: in `cb_run`, if `purge` is implausible
-   (> 0x1000), fall back to the remembered per-address value or 16 (the
-   window-procedure default) — turns the crash into correct behaviour for
-   every stdcall-4 callback while the root cause is chased.
-2. Then the root: keep `g_esp` per callback invocation across the
-   `native32_peek_message` window (or don't rebase on nested callbacks).
+### A whole core in the menu: the loop had no limit
 
-Not yet reached because of this bug: playing a mission, saving and
-loading. Not yet heard at all: Miles sound and the Smacker intro movie
-(`INTRO\SplashScreen.smk`; the menu music `MUSIC\menumix1.wav` is looked
-up).
+5,500 passes a second and 96% of a core. The host now holds it to 100 pictures a second
+(`native32_dd_fps`, `--fps N`), as on the Mac; the game's own clock is a 10 ms timer.
+Of one core, with FSR on the graphics card: main menu 21% in a window and 19% full screen
+at 3440x1440, the map 14% and 28%. Before the window fix below, drawn by GDI: menu 12%,
+map 14 to 17%, scrolling 13 to 14%. The generated C at /O2 (`-DPCRECOMP_GEN_OPT=ON`) is no better (GDI too): 13% and 14%. It took
+several minutes to build, and one file (`recomp_0022.c`) most of that, so Windows stays
+at /Od.
+
+### No scaling reached the screen: the second window (pcrecomp fix)
+
+The game throws its first window away and makes another. `present_d3d.c` had its swap
+chain on the first, refused the second, and the presenter went over to GDI for good, with
+no scaling at all. It now makes a new swap chain for the new window.
+
+### The hidden test mode
+
+`--headless` puts the game on a desktop nobody sees, with its sound off, and `--control`
+gives its input straight to the game's two hooks. Two things to know: movies stand still
+there (`SmackWait` always answers "not yet", also with `--native`; in a visible window they
+play), and two copies at once need their own `.slf` files, because the game opens them
+for itself alone (a hard link gives "Cannot init FONT file").
 
 ## The Mac port (runs)
 
 `./build-mac.sh` makes `ja2-recomp/build-mac/Jagged Alliance 2.app`: the same
 lifted C on pcrecomp's `win32hle` instead of `native32`, with
 `ja2-recomp/mac/port.c` as the whole host. `cb_tramp` and the stand-in
-DirectDraw surfaces are not in it, so neither are the bugs above.
+DirectDraw surfaces are not in it, so neither were the bugs above.
 
 ### Checked, and how
 
@@ -314,8 +322,10 @@ processor. It is what the Mac port starts with (`.scale` in `mac/port.c`).
 Compared on pictures of the map, the panel and the load screen with sharp, smooth
 and FSR in two steps (which overdoes the grain of the ground). It shows no more
 of the map: a real higher resolution would mean patching the game's screens.
-Windows has it not: `runtime/present/present_d3d.c` would need the same two
-shaders in HLSL.
+Windows has the same two shaders in HLSL (`runtime/present/present_d3d.c`,
+`PRESENT_FSR`): in the F10 menu, on F12, and what the game starts with. `present_selftest`
+checks it on the graphics card and on WARP; it costs no more than the other scalings. On
+Linux (`present_sdl.c`) there is none, and it is drawn as sharp.
 
 ### The picture's settings
 
@@ -340,9 +350,10 @@ has them. What it took:
 For the other projects and for upstream:
 
 - 46 files of `win32hle`, `macport` and the lifter are from the Commandos copy,
-  the newest. Not taken: `native32.c` and `eh32.c`, changed on both sides (three
-  conflicts, base `5bf0c58`). **That merge is for a session on Windows**, where
-  it can be built and tried.
+  the newest. `native32.c` and `eh32.c` were merged on Windows on 2026-12-27: Commandos'
+  copy held all of this one's changes, so both are now the same as there.
+- `present/present_d3d.c`, `present.c`, `present.h`: fsr, and a new window (above). For
+  Commandos and the others too.
 - `win32hle/mss.c`: 42 more Miles calls (samples with 3D, providers, waveOut,
   named files), and streams read with `pread`: two streams on one archive's
   handle moved each other's place. Commandos can have that too.
@@ -360,9 +371,7 @@ For the other projects and for upstream:
 
 ### Later
 
-- Windows: build it again (not done since these changes; `recomp_types.h` is the
-  one Commandos builds with there), the merge above, then the open bug. The Mac
-  runs the same C, so a crash there is in the host, not in the lift.
+- Play on by hand, past the first map, on both systems.
 - A real higher resolution, as our own patches to the exe.
 - Bugs of the original game: JA2 Stracciatella's changelog lists what it fixed
   ("Bugfix (vanilla)"). Its code cannot be copied here: the licence of the 2004

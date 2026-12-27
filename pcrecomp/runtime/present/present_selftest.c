@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
     SDL_Init(0);
 #endif
     int bad = present_test(dir);
-    check("present_test drew all five", bad == 0);
+    check("present_test drew every scaling", bad == 0);
     if (!bad) {
         int w = 0, h = 0;
         snprintf(path, sizeof path, "%s/integer.bmp", dir);
@@ -257,6 +257,14 @@ int main(int argc, char** argv) {
         uint32_t c = bmp_px(path, 300, 301, &w, &h);
         check("crt.bmp: scanlines darken and brighten the red, and only the red",
               c != 0xFFC00000u && (c & 0xFF0000) && !(c & 0xFFFF));
+#ifdef _WIN32
+        /* fsr keeps flat color as it is, right up to the picture's sides, and sharpens
+         * without going past black, white or the colors either side of an edge. */
+        snprintf(path, sizeof path, "%s/fsr.bmp", dir);
+        check("fsr.bmp: flat red, blue and white unchanged, white to the corners",
+              bmp_px(path, 300, 300, &w, &h) == 0xFFC00000u && bmp_px(path, 720, 540, &w, &h) == 0xFF0000C0u &&
+              bmp_px(path, 0, 0, &w, &h) == 0xFFFFFFFFu && bmp_px(path, 1439, 1079, &w, &h) == 0xFFFFFFFFu);
+#endif
     }
     printf("%d failed\n", fails);
     return fails;

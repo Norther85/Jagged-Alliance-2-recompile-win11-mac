@@ -63,7 +63,7 @@ target_link_options(ja2 PRIVATE /BASE:0x60000000 /FIXED:NO /DYNAMICBASE:NO
                          /NXCOMPAT /LARGEADDRESSAWARE /STACK:0x40000
                          /MANIFESTUAC:NO /MAP /ENTRY:mainCRTStartup)
 set_source_files_properties(src/runtime/host.c PROPERTIES COMPILE_OPTIONS "/W3")
-target_link_libraries(ja2 PRIVATE user32 gdi32 kernel32 winmm advapi32 dxguid dbghelp)
+target_link_libraries(ja2 PRIVATE user32 gdi32 kernel32 winmm advapi32 ole32 dxguid dbghelp)
 
 # The game's icon and version, from the original exe's resources (made by
 # tools/resources.py), so the installed exe looks like the game's.

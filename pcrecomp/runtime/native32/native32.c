@@ -632,16 +632,26 @@ uint32_t native32_export(uint32_t base, const char* name) {
 static struct { uint32_t va; char name[60]; } g_names[MAX_NAMES];
 static int g_name_n;
 
+/* Every native call asks for its name (g_cur_import), so this is a hash, not a
+ * walk: The Longest Journey has over a thousand names, and the walk was a
+ * quarter of its busiest thread's time. Slots hold index + 1; 0 ends a probe. */
+#define NAME_SLOTS (MAX_NAMES * 4)
+static volatile uint16_t g_name_slot[NAME_SLOTS];
+static uint32_t name_slot(uint32_t va) { return (va * 2654435761u >> 16) & (NAME_SLOTS - 1); }
+
 const char* native32_name(uint32_t va) {
-    for (int i = 0; i < g_name_n; i++)
-        if (g_names[i].va == va) return g_names[i].name;
+    for (uint32_t h = name_slot(va); g_name_slot[h]; h = (h + 1) & (NAME_SLOTS - 1))
+        if (g_names[g_name_slot[h] - 1].va == va) return g_names[g_name_slot[h] - 1].name;
     return NULL;
 }
 
 static void add_name(uint32_t va, const char* dll, const char* fn) {
     if (g_name_n < MAX_NAMES && !native32_name(va)) {
         _snprintf(g_names[g_name_n].name, sizeof g_names[0].name - 1, "%s!%s", dll, fn);
-        g_names[g_name_n++].va = va;
+        g_names[g_name_n].va = va;
+        uint32_t h = name_slot(va);
+        while (g_name_slot[h]) h = (h + 1) & (NAME_SLOTS - 1);
+        g_name_slot[h] = (uint16_t)++g_name_n;     /* last: the entry is whole when it can be found */
     }
 }
 
@@ -671,6 +681,43 @@ static int trace_dll(uint32_t fn) {
         lo = (uint32_t)(uintptr_t)m, hi = lo + nt->OptionalHeader.SizeOfImage;
     }
     return fn >= lo && fn < hi;
+}
+
+/* A C++ exception thrown inside a native call (MFC42's CFile::Remove: "file not
+ * found") that a guest caller has a catch for. Windows walks only the host's
+ * frames, so it went past the lifted function to whatever native code further
+ * out would take it, over the host stack of every guest frame between: The
+ * Longest Journey's first save showed MFC's error box and crashed. The bridge
+ * therefore has a frame of its own. Windows asks it after the native callee's
+ * own handlers have declined; if a guest frame inside the current callback
+ * catches the type, the native frames are unwound to here (their destructors
+ * run) and eh32 dispatches the throw over the guest's frames. The object is on
+ * the thrower's stack, which the unwind frees: it is copied first. */
+struct recomp_ehframe;
+static int eh32_guest_catches(uint32_t chain, uint32_t stop, uint32_t info, uint32_t* size);
+static void eh32_native_throw(uint32_t obj, uint32_t info);
+static struct recomp_ehframe* eh32_frames(void);
+static void eh32_set_frames(struct recomp_ehframe* f);
+struct cb_guard;
+static struct cb_guard* cb_guard_now(uint32_t* chain);
+static void cb_guard_set(struct cb_guard* g);
+static __declspec(thread) struct { uint32_t info; uint32_t obj[64]; } t_nthrow;
+static int native_throw_filter(EXCEPTION_POINTERS* ep) {
+    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    mstate* m = (mstate*)TlsGetValue(g_mach_tls);
+    uint32_t stop = 0, size = 0;
+    if (er->ExceptionCode != 0xE06D7363u || er->NumberParameters < 3 || !er->ExceptionInformation[2] || !m)
+        return EXCEPTION_CONTINUE_SEARCH;
+    cb_guard_now(&stop);
+    /* The machine is given up here: this thread's saved registers, not the globals. */
+    if (!eh32_guest_catches(MEM32(m->r.fs), stop, (uint32_t)er->ExceptionInformation[2], &size)) return EXCEPTION_CONTINUE_SEARCH;
+    if (size > sizeof t_nthrow.obj) {
+        fprintf(stderr, "[eh32] native throw of %u bytes: too large to pass to the guest\n", size);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    memcpy(t_nthrow.obj, (void*)er->ExceptionInformation[1], size);
+    t_nthrow.info = (uint32_t)er->ExceptionInformation[2];
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 static void native_bridge(void) {
@@ -704,8 +751,14 @@ static void native_bridge(void) {
     }
     g_cur_import = native32_name(fn);
     if (!g_cur_import) g_cur_import = "(native)";
+    uint32_t s_esp = g_esp, s_ebx = g_ebx, s_esi = g_esi, s_edi = g_edi, s_ebp = g_ebp, s_func = g_cur_func;
+    uint32_t s_chain = MEM32(g_fs_base), s_anchor = __readfsdword(0x14);
+    int s_top = g_fp_top;
+    struct recomp_ehframe* s_frames = eh32_frames();
+    struct cb_guard* s_guard = cb_guard_now(NULL);
     mach_leave();
     SetLastError(guest_error);
+    __try {
     /* The locals are reached through whatever base register the compiler
      * chose, and the asm must leave it alone. MSVC uses ebp; clang-cl uses
      * esi (its x86 base pointer, for a frame it realigns), so the old
@@ -757,6 +810,12 @@ static void native_bridge(void) {
         fnstsw ax
         mov  sw1, ax             ; x87 TOP after
     }
+    } __except (native_throw_filter(GetExceptionInformation())) {
+        __writefsdword(0x14, s_anchor);
+        mach_enter();
+        g_cur_import = saved_import;
+        eh32_native_throw((uint32_t)(uintptr_t)t_nthrow.obj, t_nthrow.info);   /* does not return */
+    }
     /* The x87 control word comes back as it went in. Direct3D (7, 8 and 9,
      * unless the device is made with FPU_PRESERVE) sets the calling thread
      * to 24-bit precision at CreateDevice and leaves it there. The lifted
@@ -780,6 +839,16 @@ static void native_bridge(void) {
      * itself and back out of FindNextFileA. */
     DWORD last_error = GetLastError();
     mach_enter();
+    /* A throw from inside a callback that native code further out caught (MFC's
+     * AfxCallWndProc catches everything) never came back through cb_run, so the
+     * thread's registers are the dead callback's. Put this caller's back. */
+    if (g_esp != s_esp) {
+        g_esp = s_esp, g_ebx = s_ebx, g_esi = s_esi, g_edi = s_edi, g_ebp = s_ebp, g_cur_func = s_func;
+        MEM32(g_fs_base) = s_chain;
+        g_fp_top = s_top;
+        eh32_set_frames(s_frames);
+        cb_guard_set(s_guard);
+    }
     if (st_ret) fp_push_impl(g_st, &g_fp_top, r_st);
     g_cur_import = saved_import;
     g_eax = r_eax;
@@ -1385,6 +1454,8 @@ static void* g_ddw_fake[4];
 static HRESULT ddw_create_primary(int k, void* self, void* desc, void** out, void* outer);
 static void ddw_drawn(int k);
 static void ddw_hook(void* surf, int k);
+static void ddw_forget_back(void);
+static void* g_ddw_owner;
 static void ddw_fill(uint8_t* d, int w, int h, int bpp);
 static int g_ddw_bpp;
 static HRESULT WINAPI dd_surf(int k, void* self, void* desc, void** out, void* outer) {
@@ -1682,7 +1753,11 @@ static HRESULT ddw_create_primary(int k, void* self, void* desc, void** out, voi
     }
     fprintf(stderr, "[native32] windowed DirectDraw: primary %dx%dx%d as an off-screen surface %p -> %08lX\n",
             g_ddw_w, g_ddw_h, g_ddw_bpp, out ? *out : NULL, (unsigned long)hr);
-    if (hr >= 0 && out && *out) ddw_hook(*out, k == 1 ? 0 : k);
+    if (hr >= 0 && out && *out) {
+        ddw_forget_back();                                     /* the chain of the primary before */
+        g_ddw_owner = self;
+        ddw_hook(*out, k == 1 ? 0 : k);
+    }
     /* A flip chain (DDSCL fullscreen primary with FLIP|COMPLEX and a back
      * buffer: Jagged Alliance 2): a stand-in back buffer beside the primary,
      * which ddw_getattached hands out and dd_flip flips over it by copy. */
@@ -1785,6 +1860,51 @@ static HRESULT WINAPI ddw_bltfast(int k, void* self, DWORD x, DWORD y, void* src
     ddw_drawn(k);
     return hr;
 }
+/* Release, of a surface and of DirectDraw (which takes its surfaces with it).
+ * The surfaces above are kept as bare pointers, and a game that makes them
+ * again (Commandos, between its menu, a mission and the way out) frees the old
+ * ones with a frame still pending: the next flush locked freed memory, and
+ * Beyond the Call of Duty crashed there, now and then. A new surface at the old
+ * address was taken for the stand-in, too. So what is gone is forgotten. */
+static void* g_ddw_owner;                  /* the DirectDraw the stand-in was made with */
+typedef ULONG (WINAPI *dd_release_t)(void*);
+static dd_release_t g_dd_release[4], g_dd_drelease[4];
+static void ddw_forget_back(void) {
+    g_ddw_back_obj = NULL;
+    for (int j = 0; j < 4; j++) g_ddw_back[j] = NULL;
+}
+static ULONG ddw_release(int k, void* self) {
+    ULONG n = g_dd_release[k](self);
+    if (n) return n;
+    for (int j = 0; j < 4; j++) {
+        if (g_dd_primary[j] == self) g_dd_primary[j] = NULL;
+        if (g_ddw_back[j] == self) g_ddw_back[j] = NULL;
+        if (g_ddw_fake[j] == self) {
+            g_ddw_fake[j] = NULL;
+            InterlockedCompareExchange(&g_ddw_dirty, 0, j + 1);
+        }
+    }
+    if (g_ddw_back_obj == self) g_ddw_back_obj = NULL;
+    return n;
+}
+static ULONG ddw_drelease(int k, void* self) {
+    ULONG n = g_dd_drelease[k](self);
+    if (n || self != g_ddw_owner) return n;
+    g_ddw_owner = NULL;
+    for (int j = 0; j < 4; j++) g_ddw_fake[j] = NULL;
+    ddw_forget_back();
+    InterlockedExchange(&g_ddw_dirty, 0);
+    return n;
+}
+#define DDW_RELEASE_HOOKS(n, k) \
+    static ULONG WINAPI ddw_release##n(void* s) { return ddw_release(k, s); } \
+    static ULONG WINAPI ddw_drelease##n(void* s) { return ddw_drelease(k, s); }
+DDW_RELEASE_HOOKS(1, 0) DDW_RELEASE_HOOKS(2, 1) DDW_RELEASE_HOOKS(4, 2) DDW_RELEASE_HOOKS(7, 3)
+static void ddw_hook_release(void* surf, int k) {
+    void* rel[4] = { (void*)ddw_release1, (void*)ddw_release2, (void*)ddw_release4, (void*)ddw_release7 };
+    dd_patch(&(*(void***)surf)[2], rel[k], (void**)&g_dd_release[k]);
+}
+
 static HRESULT WINAPI ddw_reldc(int k, void* self, HDC dc) {
     HRESULT hr = g_dd_reldc[k](self, dc);
     if (self == g_ddw_fake[k]) ddw_drawn(k);
@@ -1833,6 +1953,7 @@ static void ddw_hook(void* surf, int k) {
     void* getatt[4] = { (void*)ddw_getatt1, (void*)ddw_getatt2, (void*)ddw_getatt4, (void*)ddw_getatt7 };
     void** vt = *(void***)surf;
     g_ddw_fake[k] = surf;
+    ddw_hook_release(surf, k);
     dd_patch(&vt[0], g_dd_sqi_mine[k], (void**)&g_dd_sqi[k]);      /* QueryInterface */
     dd_patch(&vt[5], g_dd_blt_mine[k], (void**)&g_dd_blt[k]);      /* Blt */
     dd_patch(&vt[7], bltfast[k], (void**)&g_dd_bltfast[k]);        /* BltFast */
@@ -1900,7 +2021,7 @@ static HRESULT WINAPI ddw_getattached(int k, void* self, void* caps, void** out)
     static const GUID* const iid[4] = { &g_dds_iid[0], &g_dds_iid[1], &g_dds_iid[3], &g_dds_iid[4] };
     typedef HRESULT (WINAPI *qi_t)(void*, const GUID*, void**);
     HRESULT hr = ((qi_t)(*(void***)g_ddw_back_obj)[0])(g_ddw_back_obj, iid[k], out);
-    if (hr >= 0 && *out) g_ddw_back[k] = *out;
+    if (hr >= 0 && *out) g_ddw_back[k] = *out, ddw_hook_release(*out, k);
     return hr;
 }
 #define DDW_GETATT_HOOKS(n, k) \
@@ -1918,6 +2039,8 @@ static void dd_fix(void*** obj, int k) {
         void* coop[4] = { (void*)ddw_coop1, (void*)ddw_coop2, (void*)ddw_coop4, (void*)ddw_coop7 };
         void* getmode[4] = { (void*)ddw_getmode1, (void*)ddw_getmode2, (void*)ddw_getmode4, (void*)ddw_getmode7 };
         void* en[4] = { (void*)ddw_enum1, (void*)ddw_enum2, (void*)ddw_enum4, (void*)ddw_enum7 };
+        void* rel[4] = { (void*)ddw_drelease1, (void*)ddw_drelease2, (void*)ddw_drelease4, (void*)ddw_drelease7 };
+        dd_patch(&(*obj)[2], rel[k], (void**)&g_dd_drelease[k]);           /* Release */
         dd_patch(&(*obj)[8], en[k], (void**)&g_dd_enum[k]);                /* EnumDisplayModes */
         dd_patch(&(*obj)[12], getmode[k], (void**)&g_dd_getmode[k]);      /* GetDisplayMode */
         dd_patch(&(*obj)[20], coop[k], (void**)&g_dd_coop[k]);             /* SetCooperativeLevel */
@@ -2195,6 +2318,8 @@ typedef struct cb_guard {
 } cb_guard_t;
 static __declspec(thread) cb_guard_t* t_cb_guard;
 static struct recomp_ehframe* eh32_frames(void);
+static struct cb_guard* cb_guard_now(uint32_t* chain) { if (chain && t_cb_guard) *chain = t_cb_guard->chain; return t_cb_guard; }
+static void cb_guard_set(struct cb_guard* g) { t_cb_guard = g; }
 
 /* The bytes a callback popped (its `ret n`), by address, for one that ends
  * by a throw: the purge it had the last time it returned. */
@@ -2240,7 +2365,11 @@ static uint64_t __cdecl cb_run(uint32_t va, uint32_t* sp, uint32_t ecx, uint32_t
     if (!setjmp(guard.jb)) {
         f();
         eax = g_eax, edx = g_edx, purge = g_esp - before - 4;
-        if (purge > 64 || t_cb_depth > 1)
+        /* Only a wrong-looking purge, or on request: an MFC program's message
+         * maps call back at depth 2 and more all the time (The Longest
+         * Journey: hundreds a second), and writing a line for each held its
+         * movies to 6 frames a second. */
+        if (purge > 64 || (native32_trace_callbacks && t_cb_depth > 1))
             fprintf(stderr, "[cb] sub_%08X depth %d purge %u (before %08X esp %08X)\n",
                     va, t_cb_depth, purge, before, g_esp);
         if (native32_cb_out) native32_cb_out(cb_args, &eax);
@@ -2419,7 +2548,9 @@ static int atl_thunk(CONTEXT* c, uint32_t pc) {
 static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
     EXCEPTION_RECORD* er = ep->ExceptionRecord;
     uint32_t pc = (uint32_t)(uintptr_t)er->ExceptionAddress;
-    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && getenv("PCRECOMP_FAULTTRACE")) {   /* the guest's stack at a host fault */
+    static int trace = -1;                  /* asked once: every callback comes through here */
+    if (trace < 0) trace = getenv("PCRECOMP_FAULTTRACE") != NULL;
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && trace) {   /* the guest's stack at a host fault */
         fprintf(stderr, "[fault] AV at %p (%08X) in %08X, guest esp %08X:", er->ExceptionAddress,
                 er->NumberParameters >= 2 ? (uint32_t)er->ExceptionInformation[1] : 0, g_cur_func, g_esp);
         for (int i = 0; i < 24 && g_esp; i++) fprintf(stderr, " %08X", MEM32(g_esp + 4 * i));

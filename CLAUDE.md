@@ -21,7 +21,9 @@ user's own copy, on Windows 11 and macOS.
 - Saves are in `SavedGames` in the game's folder. Tests must not write to the user's own:
   give them a copy of the game (`--game DIR`), or on a Mac `--data DIR`.
 - It reads the mouse and the keyboard through its own hooks (`WH_MOUSE`, `WH_KEYBOARD`),
-  so posted messages never reach it: a test has to send real input.
+  so posted messages never reach it. On Windows a test runs unseen with
+  `--headless --control FILE`, which gives input straight to those hooks; movies stand
+  still there, so look at those in a window. On a Mac it has to send real input.
 
 ## Pipeline
 

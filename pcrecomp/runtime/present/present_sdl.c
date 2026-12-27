@@ -23,6 +23,9 @@
 
 #include "present_int.h"
 
+/* The scalings here: all but fsr, which needs shaders and is drawn as sharp. */
+enum { SDL_SCALES = PRESENT_FSR };
+
 static SDL_Window* wnd;
 static SDL_Renderer* ren;
 static present_frame s_frame = { NULL, 320, 200, 32, 0, NULL, 4, 3 };
@@ -172,7 +175,7 @@ static void draw(target* p, const SDL_Rect* d, int mode, int look) {
     if (!px) return;
     SDL_Texture* t = sized(r, &p->tex, &p->tw, &p->th, fw, fh, SDL_TEXTUREACCESS_STREAMING);
     SDL_UpdateTexture(t, NULL, look ? vivid(px, fw * fh) : px, fw * 4);
-    if (mode == PRESENT_SHARP || mode == PRESENT_CRT) {   /* whole multiple, nearest; then linear the rest */
+    if (mode == PRESENT_SHARP || mode == PRESENT_CRT || mode == PRESENT_FSR) {   /* whole multiple, nearest; then linear the rest */
         int kx = d->w / fw > 1 ? d->w / fw : 1, ky = d->h / fh > 1 ? d->h / fh : 1;
         SDL_Texture* m = sized(r, &p->mid, &p->mw, &p->mh, fw * kx, fh * ky, SDL_TEXTUREACCESS_TARGET);
         SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
@@ -216,18 +219,18 @@ int present_ask(const char* text, const char* const* labels, int n) {
 }
 
 static void display_menu(void) {
-    const char* l[PRESENT_SCALES + 4];
-    int n = PRESENT_SCALES;
-    for (int i = 0; i < PRESENT_SCALES; i++) l[i] = present_scale_labels[i];
+    const char* l[SDL_SCALES + 4];
+    int n = SDL_SCALES;
+    for (int i = 0; i < SDL_SCALES; i++) l[i] = present_scale_labels[i];
     l[n++] = g_present.look ? "Natural color" : "Vivid color";
     l[n++] = g_present.fullscreen ? "Windowed" : "Fullscreen";
     if (present_title.mute) l[n++] = g_present.muted ? "Sound on" : "Mute";
     l[n++] = "Close";
     int c = present_ask("Scaling. Sharp keeps pixels crisp at any size; integer multiplies them whole.", l, n);
-    if (c >= 0 && c < PRESENT_SCALES) { g_present.scale = c; layout(); }
-    else if (c == PRESENT_SCALES) g_present.look ^= 1;
-    else if (c == PRESENT_SCALES + 1) present_set_fullscreen(!g_present.fullscreen);
-    else if (c == PRESENT_SCALES + 2) present_toggle_mute();
+    if (c >= 0 && c < SDL_SCALES) { g_present.scale = c; layout(); }
+    else if (c == SDL_SCALES) g_present.look ^= 1;
+    else if (c == SDL_SCALES + 1) present_set_fullscreen(!g_present.fullscreen);
+    else if (c == SDL_SCALES + 2) present_toggle_mute();
     if (c >= 0) changed();
 }
 
@@ -321,7 +324,7 @@ static void event(const SDL_Event* e) {
         }
         if (k == SDLK_F10) { if (!e->key.repeat) settings_menu(); return; }
         if (k == SDLK_F12) {
-            if (!e->key.repeat) { g_present.scale = (g_present.scale + 1) % PRESENT_SCALES; layout(); changed(); }
+            if (!e->key.repeat) { g_present.scale = (g_present.scale + 1) % SDL_SCALES; layout(); changed(); }
             return;
         }
         if (k == SDLK_F9) { if (!e->key.repeat) { g_present.look ^= 1; changed(); } return; }
@@ -469,10 +472,10 @@ int present_test(const char* dir) {
     enum { W = 1440, H = 1080 };
     present_frame f;
     int bad = 0;
-    if (!present_title.frame || !present_title.frame(&f)) { fprintf(stderr, "present-test: no picture to draw\n"); return PRESENT_SCALES; }
+    if (!present_title.frame || !present_title.frame(&f)) { fprintf(stderr, "present-test: no picture to draw\n"); return SDL_SCALES; }
     s_frame = f;
     s_cw = W; s_ch = H;
-    for (int m = 0; m < PRESENT_SCALES; m++) {
+    for (int m = 0; m < SDL_SCALES; m++) {
         char path[4096];
         snprintf(path, sizeof path, "%s/%s.bmp", dir, present_scale_name(m));
         SDL_Surface* sf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_RGB888);
